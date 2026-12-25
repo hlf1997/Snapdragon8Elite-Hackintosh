@@ -5,7 +5,7 @@
 /* Reserve cdsp@9d200000 for PAS 18. Keep 32-bit DSP buffers in the
  * DarwinBoot pil-tail (0x9ee00000..0xa3400000, 70 MiB, EfiReserved, < 4 GiB).
  *   0x9ee00000 +  8 MiB -> PianoSensors (FastRPC arena)
- *   0x9f600000 +  2 MiB -> PianoAudio   (128 KiB mapped DMA buffers)
+ *   0x9f600000 +  2 MiB -> PianoAudio   (first 128 KiB DMA; upper 1 MiB reserved for PianoFingerprint)
  *   0x9f800000 + 60 MiB -> PianoCdsp    (<4 GiB RPC pool)
  */
 #define PIANO_CDSP_FW_BASE              0x9d200000ull  /* freed CDSP firmware carveout (25 MiB) */
@@ -20,10 +20,19 @@
 #define PIANO_DSP_MEMORY_SENSORS_BYTES  0x800000ull
 #define PIANO_DSP_MEMORY_AUDIO          0x9f600000ull  /* PianoAudio: 2 MiB slice (128 KiB mapped) */
 #define PIANO_DSP_MEMORY_AUDIO_BYTES    0x200000ull
+/* GFPIA passes 32-bit buffer addresses. Keep its two QTEE slots in the
+ * upper half of the audio reservation, outside both DMA and CDSP RPC. */
+#define PIANO_DSP_MEMORY_FINGERPRINT        0x9f700000ull
+#define PIANO_DSP_MEMORY_FINGERPRINT_BYTES  0x100000ull
 #define PIANO_DSP_MEMORY_CDSP           0x9f800000ull  /* PianoCdsp: 60 MiB <4 GiB RPC pool */
 #define PIANO_DSP_MEMORY_CDSP_BYTES     0x3c00000ull
 #define PIANO_DSP_MEMORY_SPARE          PIANO_DSP_MEMORY_CDSP
 #define PIANO_DSP_MEMORY_SPARE_BYTES    PIANO_DSP_MEMORY_CDSP_BYTES
+
+#if PIANO_DSP_MEMORY_FINGERPRINT < PIANO_DSP_MEMORY_AUDIO + 0x100000ull || \
+    PIANO_DSP_MEMORY_FINGERPRINT + PIANO_DSP_MEMORY_FINGERPRINT_BYTES != PIANO_DSP_MEMORY_CDSP
+#error "fingerprint slots must leave 1 MiB for audio and end before CDSP RPC"
+#endif
 
 #if defined(__cplusplus)
 static_assert(PIANO_DSP_MEMORY_SENSORS == PIANO_DSP_MEMORY_BASE, "sensors starts pil-tail");

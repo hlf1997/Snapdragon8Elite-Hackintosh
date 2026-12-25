@@ -1002,3 +1002,47 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - `tooling/linux/build-all-linux.sh`: `735e50cb4bb2c306b6975a6a714db678a11a53d9ebcfaf807cc75add074b3003` -> `e537f37ac509cbd1d51719e06f1c23c125fc90fea24bb53901e8ceebe558f626` (27169 bytes, Class A, `committed`)
 - `tooling/userland/stage.py`: `c21ab0489aca99a2f603f275ae321ca4091072621f06013124262310b3445d5c` -> `b1e84f84c4c62c9580e3e5b0307cc9272c5bd0fd59e7a88234f03589afd33ba6` (104629 bytes, Class A, `committed`)
 - `tooling/userland/test-stage.py`: `e2bab08ec869a888a6deaf295d08742f86b9f94d7bd85364e04421923422a52f` -> `8992a4a108573bfced93267b01dd11d320557f253c60f514c2b082adb480c7d3` (89487 bytes, Class A, `committed`)
+### 2026-12-25 Goodix GF3656ZS1 fingerprint support
+
+Class A, committed. Source: Piano GF3656ZS1 driver and C tools, integrated against `827cd28`. A dash denotes a new file. No runtime assets are inputs to the source build.
+
+| Path | Previous SHA-256 | New SHA-256 |
+|---|---|---|
+| `configs/k27-native-kexts.txt` | `5a17f5c71392d1502cd785a48fdb92636a2ccf7330915279a2c7ab154108d641` | `de1b7d361a9452bc199d4415f9f586af0dde1921a89c5307b1d28ada769e1a6e` |
+| `drivers/PianoFingerprint/PianoFingerprint.cpp` | — | `738edcd7045b05059d4f24c4d26f1e99b66570b798945937b001076de196e963` |
+| `drivers/PianoFingerprint/PianoFingerprint.h` | — | `97cee73bd39c3b3c20fc9f3adcdd72f0f3144f8a8420f341e34bcf26c2b272d3` |
+| `drivers/PianoFingerprint/PianoFingerprintAbi.h` | — | `06144b0120b71095cf524b4df35122788cdcd554c95f3b2b33506a964dc0d87d` |
+| `drivers/PianoFingerprint/PianoFingerprintGpio.h` | — | `013f53a1bd6cd1aca365642767bb5c040eb8fb677f28ad53149842a53603f088` |
+| `drivers/PianoFingerprint/PianoFingerprintListeners.h` | — | `6cadcb344895e32845b4575ee8504580c52fb10b8c33a7072a3e1286df40801b` |
+| `drivers/PianoFingerprint/PianoFingerprintMemory.h` | — | `b86843c153b623d674e70ac519dfe3f272c483a99f0308368bee6366a773c811` |
+| `drivers/PianoFingerprint/PianoFingerprintQtee.cpp` | — | `506e75b4d672d9ecea68033972526541e7c9b3951b8afeba2a0141c20e1a872e` |
+| `drivers/PianoFingerprint/PianoFingerprintQtee.h` | — | `ff0e031f658842d81c5cea1e85fa94499fc4d0973c0edfaff67683f6bdc5bded` |
+| `drivers/PianoFingerprint/PianoFingerprintStorage.cpp` | — | `1d0f4e8a560f0832de6057232dc0c0884893f5578d8aef5f5f81353b9eee6933` |
+| `drivers/PianoFingerprint/PianoFingerprintStorage.h` | — | `e540fecda0e563a1861b52616450416c65f20e797d53d7d26ddf86cc4010b4fc` |
+| `drivers/PianoFingerprint/PianoFingerprintUserClient.cpp` | — | `934f7263cbbc5ec4dc932fb685b51475d709ca0388f59a50dadc3b8f3895ca6d` |
+| `drivers/PianoFingerprint/PianoFingerprintWire.h` | — | `d5e009ae644b20c5afad200650b7541cb6e6ffbd4130a21487eb8a7eb74b37a5` |
+| `drivers/PianoFingerprint/tests/fingerprint_host.cpp` | — | `44cdc9200379666b5bb087e7eeb955d20ac1b48cbaa40ad7c19ac38080356e87` |
+| `drivers/PianoFingerprint/tests/run-userland.sh` | — | `1e47bcd40c3495726f0b1e156e2ec2cf156187695fc9075dd91244051a0013e1` |
+| `drivers/PianoFingerprint/tests/test_gfpia_protocol.cpp` | — | `e09d8ff37b7bd8763226058d74f6288f9631827173f476b14eb9da87e1aa2da3` |
+| `drivers/PianoFingerprint/tests/test_ipc_policy.cpp` | — | `32c153acad5e0a1d0f84566cdf96ad89280565481c5279bc591ac2bd1e0d2506` |
+| `drivers/include/PianoDspMemory.h` | `35b0d6c66f6ffb38942cbfd820611bdc4ee1363b9ae3d6caa9a2af94512ee3a5` | `6a26e8643fafacd4905adcabd3f6c124ce78a0e61fba6e66d2767d66b7fc6147` |
+| `tooling/fingerprint/README.md` | — | `1176a1f8fb039b0bb028645adf4d6d6eb50734c72ddaf4db69cfc75b1b545035` |
+| `tooling/fingerprint/build.sh` | — | `59ecb7386e8031649fdb18708112bb80850ae187326fabf4d556f5460e87bcdb` |
+| `tooling/fingerprint/org.unixnu.piano-fingerprint.lock-agent.plist` | — | `02a1ad3bf22b74dab620634d2c1159d6eb35a956d0bf3030e97ddf493874a02d` |
+| `tooling/fingerprint/org.unixnu.piano-fingerprint.plist` | — | `fb883c3d829b174792b491d18f11ecc94204b5c09f1cc6d97dd6d4a333d79df7` |
+| `tooling/fingerprint/pam_piano_fp.c` | — | `301db674f4f8e21c12f7c36f6cce81beabfa93c149b1f18dac20d0ace38b257c` |
+| `tooling/fingerprint/piano_fp_cli.c` | — | `02b1382c62df4e3f5e8a8d65ca18340b1cb5188a484647249286ab9406706a89` |
+| `tooling/fingerprint/piano_fp_client.c` | — | `26521d8056fdb1dbdb9945ef04abc4efb78bfe75c7fd0b0c5ade0f2fc156fae6` |
+| `tooling/fingerprint/piano_fp_client.h` | — | `64b81196d00d236e832477ee38554b3cd45f48cd93af31179d9a72eb32d03f05` |
+| `tooling/fingerprint/piano_fp_db.c` | — | `be061d1413f07934dd906b0bbddb6defdfb6a98bbd9dfabdb09cb598ec908440` |
+| `tooling/fingerprint/piano_fp_db.h` | — | `ca0b11b5599418b88298101d3b74649228f684e6ff406e342c2c05e89d68efb2` |
+| `tooling/fingerprint/piano_fpd.c` | — | `d1ac750e1d61a5df3e905ee404754bde8ab9accd762f9267a0355db17338ec7b` |
+| `tooling/fingerprint/piano_gfpia.c` | — | `0b952fa3926e29fbc5725872fc8a34fbdcd21ab6bdd5cf183436e9dc8cbe2d0e` |
+| `tooling/fingerprint/piano_gfpia.h` | — | `358591e9a295a515ae47dd9f64d3b11f053038f801cfd06c83f20b05aabf2dd7` |
+| `tooling/fingerprint/piano_ipc.c` | — | `ec8e4611d7bc114449c0c0ebf69450bcfe17459924b33b0987ad6368c1c6cdbb` |
+| `tooling/fingerprint/piano_ipc.h` | — | `7c11dfbe0d8b8a7cc297c68e066e566e781bc2b880fac260cd0de7347dc54960` |
+| `tooling/fingerprint/piano_ipc_policy.c` | — | `a1f6e9d6c15d2693cde70bebf80e0ae0dd6cd360aa9d2fa8c663375293c63ae6` |
+| `tooling/fingerprint/piano_lock_agent.c` | — | `f6194258c2e1d8b8338be72581954b4005020932b461d6e8eb046c44bdb12b68` |
+| `tooling/k27/build-native-image.sh` | `395a468bb292a2e0775498c3714a19a23e8ac2cba3e13bf2b4f69f2b95b3b57b` | `014dae25e91b34f966d448749ab824ac59298c1f5ee55cb72689d7c0421bba28` |
+| `tooling/k27/build-native-piano-fingerprint.sh` | — | `5f99e75452b8e1b9f10fe1b17e877a1c0263bf7d96b35634699594e760cb8932` |
+| `tooling/k27/kext/PianoFingerprint.json` | — | `c526aae30a47376514bc02d1cbe598e3ed8ad4c783dc2d6ef5d788693c8e5262` |

@@ -686,7 +686,7 @@
       "id": "script.build-native-image.sh",
       "category": "scripts",
       "path": "tooling/k27/build-native-image.sh",
-      "sha256": "fdfa61929ee71eee96d95a8274e3a70cc389a989b2d045019c767e39216af0d3",
+      "sha256": "6aa18c0d3105247f124d0a88e6aeaaf027223aa9c932c63bfde3a046303e5bd7",
       "origin": "upstream lenzhang/UniXNU-xiaomipad8pro@5ba8df86 (absorbed into first-party tree)",
       "class": "A",
       "status": "committed",
@@ -1771,8 +1771,8 @@
     {
       "path": "tooling/k27/build-native-image.sh",
       "old_sha256": "8eb5533a8a0c6d5d20fc4f0d5293eabe9c289141eeb60c5b288cd6165b73c48d",
-      "new_sha256": "fdfa61929ee71eee96d95a8274e3a70cc389a989b2d045019c767e39216af0d3",
-      "source": "fix/oss-linux-build-and-ci",
+      "new_sha256": "6aa18c0d3105247f124d0a88e6aeaaf027223aa9c932c63bfde3a046303e5bd7",
+      "source": "Piano GF3656ZS1",
       "class": "A",
       "status": "committed"
     },
@@ -3237,6 +3237,302 @@
       "old_sha256": null,
       "new_sha256": "e4e011d9b7eeb9916e25bbd7d1e53ef1ef236575fb769bd49fbfaf3b583395d2",
       "source": "public-main",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "configs/k27-native-kexts.txt",
+      "old_sha256": "5a17f5c71392d1502cd785a48fdb92636a2ccf7330915279a2c7ab154108d641",
+      "new_sha256": "de1b7d361a9452bc199d4415f9f586af0dde1921a89c5307b1d28ada769e1a6e",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/PianoFingerprint.cpp",
+      "old_sha256": null,
+      "new_sha256": "738edcd7045b05059d4f24c4d26f1e99b66570b798945937b001076de196e963",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/PianoFingerprint.h",
+      "old_sha256": null,
+      "new_sha256": "97cee73bd39c3b3c20fc9f3adcdd72f0f3144f8a8420f341e34bcf26c2b272d3",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/PianoFingerprintAbi.h",
+      "old_sha256": null,
+      "new_sha256": "06144b0120b71095cf524b4df35122788cdcd554c95f3b2b33506a964dc0d87d",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/PianoFingerprintGpio.h",
+      "old_sha256": null,
+      "new_sha256": "013f53a1bd6cd1aca365642767bb5c040eb8fb677f28ad53149842a53603f088",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/PianoFingerprintListeners.h",
+      "old_sha256": null,
+      "new_sha256": "6cadcb344895e32845b4575ee8504580c52fb10b8c33a7072a3e1286df40801b",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/PianoFingerprintMemory.h",
+      "old_sha256": null,
+      "new_sha256": "b86843c153b623d674e70ac519dfe3f272c483a99f0308368bee6366a773c811",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/PianoFingerprintQtee.cpp",
+      "old_sha256": null,
+      "new_sha256": "506e75b4d672d9ecea68033972526541e7c9b3951b8afeba2a0141c20e1a872e",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/PianoFingerprintQtee.h",
+      "old_sha256": null,
+      "new_sha256": "ff0e031f658842d81c5cea1e85fa94499fc4d0973c0edfaff67683f6bdc5bded",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/PianoFingerprintStorage.cpp",
+      "old_sha256": null,
+      "new_sha256": "1d0f4e8a560f0832de6057232dc0c0884893f5578d8aef5f5f81353b9eee6933",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/PianoFingerprintStorage.h",
+      "old_sha256": null,
+      "new_sha256": "e540fecda0e563a1861b52616450416c65f20e797d53d7d26ddf86cc4010b4fc",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/PianoFingerprintUserClient.cpp",
+      "old_sha256": null,
+      "new_sha256": "934f7263cbbc5ec4dc932fb685b51475d709ca0388f59a50dadc3b8f3895ca6d",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/PianoFingerprintWire.h",
+      "old_sha256": null,
+      "new_sha256": "d5e009ae644b20c5afad200650b7541cb6e6ffbd4130a21487eb8a7eb74b37a5",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/tests/fingerprint_host.cpp",
+      "old_sha256": null,
+      "new_sha256": "44cdc9200379666b5bb087e7eeb955d20ac1b48cbaa40ad7c19ac38080356e87",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/tests/run-userland.sh",
+      "old_sha256": null,
+      "new_sha256": "1e47bcd40c3495726f0b1e156e2ec2cf156187695fc9075dd91244051a0013e1",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/tests/test_gfpia_protocol.cpp",
+      "old_sha256": null,
+      "new_sha256": "e09d8ff37b7bd8763226058d74f6288f9631827173f476b14eb9da87e1aa2da3",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoFingerprint/tests/test_ipc_policy.cpp",
+      "old_sha256": null,
+      "new_sha256": "32c153acad5e0a1d0f84566cdf96ad89280565481c5279bc591ac2bd1e0d2506",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/include/PianoDspMemory.h",
+      "old_sha256": "35b0d6c66f6ffb38942cbfd820611bdc4ee1363b9ae3d6caa9a2af94512ee3a5",
+      "new_sha256": "6a26e8643fafacd4905adcabd3f6c124ce78a0e61fba6e66d2767d66b7fc6147",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/README.md",
+      "old_sha256": null,
+      "new_sha256": "1176a1f8fb039b0bb028645adf4d6d6eb50734c72ddaf4db69cfc75b1b545035",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/build.sh",
+      "old_sha256": null,
+      "new_sha256": "59ecb7386e8031649fdb18708112bb80850ae187326fabf4d556f5460e87bcdb",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/org.unixnu.piano-fingerprint.lock-agent.plist",
+      "old_sha256": null,
+      "new_sha256": "02a1ad3bf22b74dab620634d2c1159d6eb35a956d0bf3030e97ddf493874a02d",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/org.unixnu.piano-fingerprint.plist",
+      "old_sha256": null,
+      "new_sha256": "fb883c3d829b174792b491d18f11ecc94204b5c09f1cc6d97dd6d4a333d79df7",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/pam_piano_fp.c",
+      "old_sha256": null,
+      "new_sha256": "301db674f4f8e21c12f7c36f6cce81beabfa93c149b1f18dac20d0ace38b257c",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/piano_fp_cli.c",
+      "old_sha256": null,
+      "new_sha256": "02b1382c62df4e3f5e8a8d65ca18340b1cb5188a484647249286ab9406706a89",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/piano_fp_client.c",
+      "old_sha256": null,
+      "new_sha256": "26521d8056fdb1dbdb9945ef04abc4efb78bfe75c7fd0b0c5ade0f2fc156fae6",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/piano_fp_client.h",
+      "old_sha256": null,
+      "new_sha256": "64b81196d00d236e832477ee38554b3cd45f48cd93af31179d9a72eb32d03f05",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/piano_fp_db.c",
+      "old_sha256": null,
+      "new_sha256": "be061d1413f07934dd906b0bbddb6defdfb6a98bbd9dfabdb09cb598ec908440",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/piano_fp_db.h",
+      "old_sha256": null,
+      "new_sha256": "ca0b11b5599418b88298101d3b74649228f684e6ff406e342c2c05e89d68efb2",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/piano_fpd.c",
+      "old_sha256": null,
+      "new_sha256": "d1ac750e1d61a5df3e905ee404754bde8ab9accd762f9267a0355db17338ec7b",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/piano_gfpia.c",
+      "old_sha256": null,
+      "new_sha256": "0b952fa3926e29fbc5725872fc8a34fbdcd21ab6bdd5cf183436e9dc8cbe2d0e",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/piano_gfpia.h",
+      "old_sha256": null,
+      "new_sha256": "358591e9a295a515ae47dd9f64d3b11f053038f801cfd06c83f20b05aabf2dd7",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/piano_ipc.c",
+      "old_sha256": null,
+      "new_sha256": "ec8e4611d7bc114449c0c0ebf69450bcfe17459924b33b0987ad6368c1c6cdbb",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/piano_ipc.h",
+      "old_sha256": null,
+      "new_sha256": "7c11dfbe0d8b8a7cc297c68e066e566e781bc2b880fac260cd0de7347dc54960",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/piano_ipc_policy.c",
+      "old_sha256": null,
+      "new_sha256": "a1f6e9d6c15d2693cde70bebf80e0ae0dd6cd360aa9d2fa8c663375293c63ae6",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/fingerprint/piano_lock_agent.c",
+      "old_sha256": null,
+      "new_sha256": "f6194258c2e1d8b8338be72581954b4005020932b461d6e8eb046c44bdb12b68",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/k27/build-native-piano-fingerprint.sh",
+      "old_sha256": null,
+      "new_sha256": "5f99e75452b8e1b9f10fe1b17e877a1c0263bf7d96b35634699594e760cb8932",
+      "source": "Piano GF3656ZS1",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/k27/kext/PianoFingerprint.json",
+      "old_sha256": null,
+      "new_sha256": "c526aae30a47376514bc02d1cbe598e3ed8ad4c783dc2d6ef5d788693c8e5262",
+      "source": "Piano GF3656ZS1",
       "class": "A",
       "status": "committed"
     }
