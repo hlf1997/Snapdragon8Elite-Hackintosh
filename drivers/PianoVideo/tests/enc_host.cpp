@@ -358,8 +358,28 @@ void testMappedEncodeLayout()
     uint32_t idx = 0, cap = 0;
     uint8_t *dst = nullptr;
     assert(enc.acquireInput(idx, dst, cap) == 0 && dst == layout.find(Raw, idx)->cpu);
-    enc.abortInput(idx);
+    std::memset(dst, 0x5Au, g.raw);
+    assert(enc.submitInput(idx, 1000ULL, false, 0u, -1) == 0);
+    assert(enc.pump() == 0);
+    EncOutput out{};
+    assert(enc.popOutput(out) && out.bytes > 0u && out.index < EncGeometry::kOutputSlots);
+    const Buffer *bs = layout.find(Bitstream, out.index);
+    assert(bs && bs->cpu == owner.arenaBuf.data() + bs->off);
+    assert(enc.releaseOutput(out.index) == 0);
+    // Re-entering start() on an active session must be rejected.
+    assert(enc.start(0x56360002u, p) == kErrHfi);
     assert(enc.shutdown() == 0);
+
+    // Negative: undersized pre-mapped layout (smaller resolution) must be rejected.
+    EncParams bigger = p;
+    bigger.width = 640;
+    bigger.height = 480;
+    MockOwner<MockHw<false>> badOwner;
+    badOwner.dma.arena = nullptr;
+    Layout smallLayout;
+    assert(populateEncLayout(smallLayout, g));
+    EncSession<MockOwner<MockHw<false>>> badEnc(badOwner, smallLayout);
+    assert(badEnc.start(0x56360003u, bigger) == kErrNoMemory);
   }
   std::printf("enc_host: mapped AVC and HEVC encoder layouts PASS\n");
 }

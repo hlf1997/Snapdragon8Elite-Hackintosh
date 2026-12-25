@@ -27218,12 +27218,24 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
             if (sLoad == NM_LOAD_ACTION_LOAD) sLoad = NM_LOAD_ACTION_DONT_CARE;
             if (sStore == NM_STORE_ACTION_STORE) sStore = NM_STORE_ACTION_DONT_CARE;
         }
-        // A separate or stencil-only attachment must reference the S8 plane, not
-        // the start of the combined allocation. Shared depth/stencil is split below.
-        if (stex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
-            stex->_layout == NM_LAYOUT_TILED_6_3 && (!depth0Tex || stencilAtt.texture != depthRawTex)) {
+        const BOOL sameCombinedDS =
+            (depth0Tex != nil) &&
+            (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) &&
+            (((stencilAtt.texture == depthRawTex) &&
+              (stencilAtt.level == depthRawLevel) &&
+              (stencilAtt.slice == depthRawSlice)) ||
+             (stex->_parentTexture == depthRawTex &&
+              stex->_nmPixelFormat == NM_FMT_STENCIL8 &&
+              (stex->_parentRelativeLevel + stencilAtt.level) == depthRawLevel &&
+              (stex->_parentRelativeSlice + stencilAtt.slice) == depthRawSlice &&
+              stex->_desc.width == depth0Tex->_desc.width &&
+              stex->_desc.height == depth0Tex->_desc.height));
+        // A separate or stencil-only D32S8 attachment (including same texture at a different
+        // level/slice) must reference the S8 plane, not the start of the combined allocation.
+        if (!sameCombinedDS && stex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+            stex->_layout == NM_LAYOUT_TILED_6_3) {
             const MTLTextureType viewType = stex->_hwSampleCount > 1u ? MTLTextureType2DMultisample : MTLTextureType2D;
-            id view = [stex newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8
+            id view = [stex newTextureViewWithPixelFormat:(MTLPixelFormat)261 /* MTLPixelFormatX32_Stencil8 */
                                               textureType:viewType
                                                    levels:NSMakeRange(0, 1)
                                                    slices:NSMakeRange(0, 1)];
@@ -27234,21 +27246,9 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
                 return nil;
             }
             stex = (NMV2Texture *)view;
+            if (passTextureCount < 20u) passTextures[passTextureCount++] = stex;
         }
         if (depth0Tex != nil) {
-            // Pass D1/D2 P1: Compare raw texture/level/slice identity so non-zero mip/slice subviews match!
-            // Also collapse an X32_Stencil8 plane view of the same Depth32Float_Stencil8 parent texture.
-            const BOOL sameCombinedDS =
-                (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) &&
-                (((stencilAtt.texture == depthRawTex) &&
-                  (stencilAtt.level == depthRawLevel) &&
-                  (stencilAtt.slice == depthRawSlice)) ||
-                 (stex->_parentTexture == depthRawTex &&
-                  stex->_nmPixelFormat == NM_FMT_STENCIL8 &&
-                  (stex->_parentRelativeLevel + stencilAtt.level) == depthRawLevel &&
-                  (stex->_parentRelativeSlice + stencilAtt.slice) == depthRawSlice &&
-                  stex->_desc.width == depth0Tex->_desc.width &&
-                  stex->_desc.height == depth0Tex->_desc.height));
             if (sameCombinedDS) {
                 const BOOL dsNeedsIo =
                     (rp.render_mode == NM_RENDER_MODE_SYSMEM ||

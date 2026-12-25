@@ -1026,6 +1026,7 @@ static nmv2_status_t begin_segment(EmitContext &ctx) {
     ctx.cp_mem_write_dirty = false;
     ctx.has_gpu_writes = false;
     ctx.in_compute_mode = false;
+    ctx.cs_in_flight = false;
     reset_barrier_satisfied(ctx);
     ctx.gfx.bl_dirty_mask = 0xFFu;
     ctx.bo_ref_hash_epoch += 1u;
@@ -2570,6 +2571,9 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 draw.index_offset = 0ULL;
                 draw.is_indirect = 0u;
                 draw.prim_restart_explicit = 0u;
+                draw.prim_restart_enable = 0u;
+                draw.prim_restart_has_custom = 0u;
+                draw.prim_restart_custom_index = 0u;
                 draw.indirect_draw_count = 0u;
                 draw.indirect_stride = 0u;
                 if (should_skip_draw_for_tile()) {
@@ -2640,12 +2644,14 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 }
                 if (should_skip_draw_for_tile()) {
                     tile_pending_barrier_mask |= (draw.memory_barrier_mask & ~NMV2_BARRIER_FB_FETCH);
+                    draw.index_bo = nullptr;
                     break;
                 }
                 if (!nm_rp.use_gmem && !ctx.recording_gmem_ib2 && !(tile_clip && tile_clip->active)) {
                     const NmEmitStatus rst = split_sysmem_midpass(
                         estimate_draw_ib_dwords(ctx, draw, &vfd_st, fb_info), ci);
                     if (rst != NM_EMIT_OK) {
+                        draw.index_bo = nullptr;
                         return fail_at(rst, __FILE__, __LINE__, ci, c.opcode, "emit_draw_idx capacity");
                     }
                 }
@@ -2661,6 +2667,7 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 const nmv2_status_t st = emit_configured_draw_a830(
                     ctx, draw, fb_info, &pipe_st, &vfd_st, pass_idx, draw_idx, skip_imm, skip_sp);
                 draw.memory_barrier_mask = saved_b;
+                draw.index_bo = nullptr;
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw_idx");
                 emitted_pso_ci = act_pso_ci;
                 emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
@@ -2687,6 +2694,9 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 draw.indirect_iova = c.inline_args[0];
                 draw.indirect_offset = 0ULL;
                 draw.prim_restart_explicit = 0u;
+                draw.prim_restart_enable = 0u;
+                draw.prim_restart_has_custom = 0u;
+                draw.prim_restart_custom_index = 0u;
                 draw.indirect_draw_count = 0u;
                 draw.indirect_stride = 0u;
                 if (should_skip_draw_for_tile()) {
@@ -2805,24 +2815,32 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 }
                 if (should_skip_draw_for_tile()) {
                     tile_pending_barrier_mask |= (draw.memory_barrier_mask & ~NMV2_BARRIER_FB_FETCH);
+                    draw.index_bo = nullptr;
                     break;
                 }
-                if (draw_count == 0u) break;
+                if (draw_count == 0u) {
+                    draw.index_bo = nullptr;
+                    break;
+                }
                 if (!ctx.indirect_wfm_done) {
                     if (!nm_rp.use_gmem && !ctx.recording_gmem_ib2 && !(tile_clip && tile_clip->active)) {
                         const NmEmitStatus rst_wfm = split_sysmem_midpass(16u, ci);
                         if (rst_wfm != NM_EMIT_OK) {
+                            draw.index_bo = nullptr;
                             return fail_at(rst_wfm, __FILE__, __LINE__, ci, c.opcode, "indirect wfm room");
                         }
                     } else if (!ensure_stream_scratch_capacity(ctx, 24u)) {
+                        draw.index_bo = nullptr;
                         return fail_at(NM_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, c.opcode, "indirect wfm cap");
                     }
                     const nmv2_status_t wst = nmv2_pm4_emit_rb_to_tpl1_barrier(&ctx.stream, true, false, true, true);
                     if (wst != NMV2_OK) {
+                        draw.index_bo = nullptr;
                         return fail_at(map_nmv2_status(wst), __FILE__, __LINE__, ci, c.opcode, "indirect wfm");
                     }
                     const nmv2_status_t mst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_WAIT_FOR_ME, NULL, 0u);
                     if (mst != NMV2_OK) {
+                        draw.index_bo = nullptr;
                         return fail_at(map_nmv2_status(mst), __FILE__, __LINE__, ci, c.opcode, "indirect wait_for_me");
                     }
                     ctx.indirect_wfm_done = true;
@@ -2840,6 +2858,7 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                         const NmEmitStatus rst = split_sysmem_midpass(
                             estimate_draw_ib_dwords(ctx, draw, &vfd_st, fb_info), ci);
                         if (rst != NM_EMIT_OK) {
+                            draw.index_bo = nullptr;
                             return fail_at(rst, __FILE__, __LINE__, ci, c.opcode, "emit_draw_indi capacity");
                         }
                     }
@@ -2855,11 +2874,15 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                     const nmv2_status_t st = emit_configured_draw_a830(
                         ctx, draw, fb_info, &pipe_st, &vfd_st, pass_idx, draw_idx, skip_imm, skip_sp);
                     draw.memory_barrier_mask = saved_b;
-                    if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw_indi");
+                    if (st != NMV2_OK) {
+                        draw.index_bo = nullptr;
+                        return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw_indi");
+                    }
                     emitted_pso_ci = act_pso_ci;
                     emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
                     emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
                 }
+                draw.index_bo = nullptr;
                 break;
             }
             case NM_CMD_BARRIER: {
@@ -3756,8 +3779,6 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 break;
             }
             case NM_CMD_BEGIN_PASS: {
-                const NmEmitStatus wait = drain_cs_in_flight_if_needed();
-                if (wait != NM_EMIT_OK) return wait;
                 if (cmd.payload_bytes < sizeof(NmRenderPassBeginPayload)) {
                     return fail_at(NM_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "short rp");
                 }
@@ -3904,10 +3925,14 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                             const NmEmitStatus st = nm_a830_compute_d32s8_stencil_plane(
                                 depth.width, depth.height, depth.stride_bytes, depth.sample_count, &offset, &sl);
                             if (st != NM_EMIT_OK) return fail_at(st, __FILE__, __LINE__, ci, cmd.opcode, "D32S8 layout");
-                            if (offset > dbo.size || sl.total_bo_bytes > dbo.size - offset) {
+                            if (depth.offset > UINT64_MAX - offset) {
+                                return fail_at(NM_EMIT_ERR_BOUNDS_OVERFLOW, __FILE__, __LINE__, ci, cmd.opcode, "D32S8 offset");
+                            }
+                            const uint64_t s_off = depth.offset + offset;
+                            if (s_off > dbo.size || sl.total_bo_bytes > dbo.size - s_off) {
                                 return fail_at(NM_EMIT_ERR_BOUNDS_OVERFLOW, __FILE__, __LINE__, ci, cmd.opcode, "D32S8 plane");
                             }
-                            rp.stencil_surface.offset = offset;
+                            rp.stencil_surface.offset = s_off;
                             rp.stencil_surface.stride_bytes = sl.pixel_pitch; // already in bytes, including MSAA
                         }
                         rp.stencil_load_action = static_cast<nmv2_load_action_t>(s_load_raw);
@@ -4552,6 +4577,14 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         ctx.barrier_wfi_done = true;
                     }
                 }
+                if (ctx.cs_in_flight) {
+                    const NmEmitStatus cs_room = ensure_room_or_split(ctx, 4u, 0u);
+                    if (cs_room != NM_EMIT_OK) {
+                        return fail_at(cs_room, __FILE__, __LINE__, ci, cmd.opcode, "prepass cs drain room");
+                    }
+                    const NmEmitStatus wait = drain_cs_in_flight_if_needed();
+                    if (wait != NM_EMIT_OK) return fail_at(wait, __FILE__, __LINE__, ci, cmd.opcode, "prepass cs drain");
+                }
                 const GfxStateShadow pass_entry_gfx = ctx.gfx;
                 ctx.cur_seg_flags |= NM_IB_SEG_CONTAINS_RENDER_PASS;
                 if (gplan.use_gmem) {
@@ -4587,8 +4620,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                             nmv2_pm4_init(&ctx.stream, ctx.gmem_ib2_body.data(),
                                           static_cast<uint32_t>(ctx.gmem_ib2_body.size()),
                                           &ctx.cmd_bo, ctx.cmd_bo.iova);
-                            // IB2 replays draws under the pass state programmed in IB1.
+                            // IB2 records draws before IB1 emits gmem_pass_begin, so configure
+                            // pass-level stream flags (e.g. STENCIL_ONLY_PASS -> LATE_Z) up front.
                             ctx.stream.flags = saved_ib1_stream.flags;
+                            nmv2_pm4_configure_pass_stream_flags(&ctx.stream, &rp);
                             ctx.gfx = pass_entry_gfx;
                             ctx.gfx.bl_dirty_mask = 0xFFu;
                             const NmEmitStatus ib2_rst = replay_pass_commands(

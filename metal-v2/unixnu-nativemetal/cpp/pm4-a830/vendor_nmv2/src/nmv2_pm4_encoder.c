@@ -467,6 +467,17 @@ static uint32_t pack_depth_clear_for_fmt(uint32_t fmt, float v) {
     return pack_d32_clear(v);
 }
 
+/* A2D 2D clear uses R2D_FLOAT32 + OUTPUT_IFMT_2D_FLOAT for DEPTH16_UNORM
+ * (matching Mesa Turnip tu_clear_blit.cc format_to_ifmt / r2d_clear_value),
+ * so RB_A2D_CLEAR_COLOR_DW0 expects a quantized float32 [0.0, 1.0]. */
+static uint32_t pack_depth_clear_a2d_for_fmt(uint32_t fmt, float v) {
+    if (fmt == NMV2_FMT_DEPTH16_UNORM) {
+        uint32_t u = pack_depth_clear_for_fmt(fmt, v);
+        return f32_bits((float)u / 65535.0f);
+    }
+    return pack_d32_clear(v);
+}
+
 /* Mesa freedreno_util.h fd_calc_guardband(offset, scale, is_a8xx=true):
  * Computes 9-bit 3.6 fixed-point log2 guardband clip scale so offscreen giant
  * vector geometry (Maps) is clipped before rasterizer 16-bit fixed-point overflow. */
@@ -1598,10 +1609,12 @@ nmv2_status_t nmv2_a830_map_pixel_format(uint32_t pixel_format, nmv2_a830_format
         return NMV2_OK;
 
     case NMV2_FMT_DEPTH16_UNORM:
+        /* Mesa Turnip tu_clear_blit.cc: FMT6_16_UNORM must pair with R2D_FLOAT32 +
+         * OUTPUT_IFMT_2D_FLOAT in A2D (R2D_INT16 + UINT hangs A830 A2D/UCHE). */
         out_info->fmt = NMV2_FMT6_16_UNORM;
         out_info->swap = NMV2_SWAP_WZYX;
-        out_info->r2d_ifmt = NMV2_R2D_INT16;
-        out_info->a2d_out_type = NMV2_OUTPUT_IFMT_2D_UINT;
+        out_info->r2d_ifmt = NMV2_R2D_FLOAT32;
+        out_info->a2d_out_type = NMV2_OUTPUT_IFMT_2D_FLOAT;
         out_info->bpp = 2u;
         out_info->is_depth = true;
         return NMV2_OK;
@@ -4218,7 +4231,7 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
             nmv2_rect_t area = { 0u, 0u, desc->render_width, desc->render_height };
             if (area.width > desc->depth_surface.width) area.width = desc->depth_surface.width;
             if (area.height > desc->depth_surface.height) area.height = desc->depth_surface.height;
-            uint32_t dclear[4] = { pack_depth_clear_for_fmt(desc->depth_surface.format, (float)desc->clear_depth), 0u, 0u, 0u };
+            uint32_t dclear[4] = { pack_depth_clear_a2d_for_fmt(desc->depth_surface.format, (float)desc->clear_depth), 0u, 0u, 0u };
             st = emit_clear_2d_raw(stream, &desc->depth_surface, &dinfo, &area, dclear);
             if (st != NMV2_OK) return st;
         }
@@ -4934,6 +4947,18 @@ gmem_pass_sysmem_teardown:
     return NMV2_OK;
 }
 
+void nmv2_pm4_configure_pass_stream_flags(nmv2_pm4_stream_t *stream,
+                                          const nmv2_render_pass_desc_t *desc) {
+    if (!stream) return;
+    stream->flags &= ~NMV2_STREAM_FLAG_STENCIL_ONLY_PASS;
+    if (!desc) return;
+    const bool depth_present = (desc->depth_surface.format != NMV2_FMT_INVALID);
+    const bool stencil_present = (desc->stencil_surface.format != NMV2_FMT_INVALID);
+    if (!depth_present && stencil_present) {
+        stream->flags |= NMV2_STREAM_FLAG_STENCIL_ONLY_PASS;
+    }
+}
+
 nmv2_status_t nmv2_pm4_emit_gmem_tile_begin(nmv2_pm4_stream_t *stream,
                                             const nmv2_render_pass_desc_t *desc,
                                             const nmv2_gmem_plan_t *plan,
@@ -5180,9 +5205,10 @@ static nmv2_status_t emit_draw_depth_stencil_state(nmv2_pm4_stream_t *stream,
                                                    bool extra_late_z) {
     const nmv2_depth_stencil_desc_t *ds = &draw->depth_stencil;
     const bool stencil_only_pass = (stream->flags & NMV2_STREAM_FLAG_STENCIL_ONLY_PASS) != 0u;
-    // FS bypass requires EARLY_Z. Otherwise keep early Z off the dummy Z32 plane.
-    bool late_z = draw->fs && (draw->fs->writes_pos || extra_late_z ||
-                               (stencil_only_pass && ds->stencil_test_enable != 0u));
+    const bool fs_bypass = (draw->fs == NULL);
+    // FS bypass (RB_RENDER_CNTL.FS_DISABLE) requires EARLY_Z. Otherwise keep early Z off the dummy Z32 plane.
+    bool late_z = !fs_bypass && (draw->fs->writes_pos || extra_late_z ||
+                                 (stencil_only_pass && ds->stencil_test_enable != 0u));
     bool ds_active = (ds->depth_test_enable != 0u) ||
                      (ds->depth_write_enable != 0u) ||
                      (ds->stencil_test_enable != 0u);

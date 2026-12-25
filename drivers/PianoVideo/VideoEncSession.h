@@ -301,13 +301,13 @@ public:
 
   int start(uint32_t sid, const EncParams &p)
   {
+    if (stats.opened || stats.started || stats.error) return kErrHfi;
     if (!sid || !p.configureGeometry(geom)) return fail(kErrHfi);
     // V11 maps individual RAW and BITSTREAM slots before start(). Rebuilding
     // the layout here would clear their CPU pointers in Layout::add().
     if (!layout.used) {
       if (!populateEncLayout(layout, geom)) return fail(kErrNoMemory);
-    } else if (layout.used != 6u + geom.inputSlots + EncGeometry::kOutputSlots ||
-               !layout.find(Raw, 0) || !layout.find(Bitstream, 0)) {
+    } else if (!validateEncLayout(layout, geom)) {
       return fail(kErrNoMemory);
     }
     sessionId = sid;
