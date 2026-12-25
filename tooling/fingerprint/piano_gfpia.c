@@ -276,10 +276,16 @@ static GfEvent irq_event(const uint8_t *p, uint32_t error, bool enrollment) {
     return event;
 }
 static bool challenge_matches(const uint8_t *p, uint64_t challenge) {
-    // Check the challenge and authenticator type returned directly by GFPIA.
+    // Check the hw_auth_token_t (0x2ac..0x2f1) fields returned directly by GFPIA:
+    // version == 0, full 64-bit challenge match, non-zero authenticator_id, and
+    // authenticator_type either 0 (macOS without KeyMint TA, where gfpia.mdt leaves
+    // authenticator_type and the 32-byte HMAC zeroed) or HW_AUTH_FINGERPRINT (BE 2).
     // This is not independent verification of the token MAC by KeyMint.
     if (!challenge) return true;
-    return get64(p + 0x2ad) == challenge && get32(p + 0x2c5) == 0x02000000;
+    const uint32_t auth_type = get32(p + 0x2c5);
+    if (p[0x2ac] != 0 || get64(p + 0x2ad) != challenge || get64(p + 0x2bd) == 0)
+        return false;
+    return auth_type == 0 || auth_type == 0x02000000;
 }
 static GfResult service_irq(GfEngine *e, bool enrollment, uint64_t challenge,
                             GfContinue go, void *ctx, uint64_t deadline) {
@@ -287,7 +293,6 @@ static GfResult service_irq(GfEngine *e, bool enrollment, uint64_t challenge,
     memset(p, 0, GF_IRQ_BYTES);
     put32(p + 0x98, 1);
     put32(p + 0xa8, 0x200);
-    put32(p + 0x2c5, 0x02000000);
     for (unsigned round = 0; round < 32; ++round) {
         if (go && !go(ctx)) return GF_CANCELLED;
         if (e->io.monotonic_ms(e->io.ctx) >= deadline) return GF_TIMEOUT;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "piano_ipc.h"
+#include <bsm/audit.h>
 #include <pwd.h>
 #include <security/pam_appl.h>
 #include <security/pam_modules.h>
@@ -39,6 +40,16 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *handle, int flags, int argc, co
         if (tok && ((const char *)tok)[0]) return PAM_IGNORE;
     } else if (strcmp(service, "sudo") && strcmp(service, "sudo_local")) {
         return PAM_IGNORE;
+    } else {
+        const void *rhost = NULL;
+        if (pam_get_item(handle, PAM_RHOST, &rhost) == PAM_SUCCESS && rhost && ((const char *)rhost)[0])
+            return PAM_IGNORE;
+        struct auditinfo_addr aia;
+        memset(&aia, 0, sizeof(aia));
+        if (getaudit_addr(&aia, sizeof(aia)) != 0 ||
+            (aia.ai_flags & AU_SESSION_FLAG_IS_REMOTE) ||
+            !(aia.ai_flags & AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS))
+            return PAM_IGNORE;
     }
     if (pam_get_item(handle, PAM_USER, &user) != PAM_SUCCESS || !user) return PAM_IGNORE;
     if (pam_get_item(handle, PAM_RUSER, &invoker) != PAM_SUCCESS) return PAM_IGNORE;

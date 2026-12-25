@@ -37,9 +37,12 @@ images there. The optional PAM module requests a fresh sensor match and
 returns `PAM_IGNORE` on failure. It is not Apple Touch ID and does not
 independently validate the hardware token MAC through KeyMint.
 
-Runtime provisioning is separate. The root-owned directory named by
-`PIANO_FP_STORAGE_BASE` needs an `owner` file (mode 0600, numeric UID and
-account UUID separated by whitespace), private `qtee-storage/`, and the
-owner's matching TA and initialization inputs referenced in `piano_gfpia.c`.
-No firmware, calibration data, enrollment state, account identifiers or
-PAM installation scripts are distributed here.
+Runtime provisioning is separate. At startup `piano-fpd` verifies with `lstat`
+that `/private/var/piano`, `/private/var/piano/fingerprint` (`PIANO_FP_STORAGE_BASE`),
+and `/private/var/piano/fingerprint/bin` are real directories (not symlinks)
+owned by root (`uid 0`) with no group/other write bits (`!(mode & 0022)`). The
+storage directory needs an `owner` file (mode 0600, numeric UID and account UUID
+separated by whitespace), private `qtee-storage/`, and the owner's matching TA
+and initialization inputs referenced in `piano_gfpia.c`. No firmware, calibration
+data, enrollment state, account identifiers or PAM installation scripts are
+distributed here.

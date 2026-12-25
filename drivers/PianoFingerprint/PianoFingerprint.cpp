@@ -14,7 +14,8 @@ OSDefineMetaClassAndStructors(PianoFingerprint, IOService)
 namespace {
 
 using namespace pianofp;
-constexpr uint32_t kPollPeriodMs = 4;
+constexpr uint32_t kPollIdlePeriodMs = 20;
+constexpr uint32_t kPollActivePeriodMs = 5;
 
 class Lock {
 public:
@@ -156,6 +157,9 @@ bool PianoFingerprint::start(IOService *provider) {
 
     io_ = {uintptr_t(resetMap_->getVirtualAddress()), uintptr_t(irqMap_->getVirtualAddress())};
     qtee_.setVerbose(mode_ == 2);
+    // Reserve the 12 MiB contiguous TA staging buffer early at boot while RAM is unfragmented,
+    // preventing late-boot -ENOMEM (-12) failures when loading the 11.7 MiB gfpia.mdt image.
+    qtee_.preallocateTaBuffer();
     if (pianopower::join(this) != kIOReturnSuccess) {
         PMstop();
         return false;
@@ -189,6 +193,7 @@ void PianoFingerprint::stop(IOService *provider) {
     {
         Lock lock(sessionLock_);
         qtee_.shutdown();
+        qtee_.releasePreallocatedTaBuffer();
     }
     IOService::stop(provider);
 }
@@ -220,6 +225,7 @@ bool PianoFingerprint::restoreSensor(bool pulse) {
             if (!rpmhWriteActive(&disAddr, &disVal, 1)) railVoted_ = false;
             return false;
         }
+        IOSleep(2); // let vreg_l9b_3p3 settle before releasing GPIO73 reset
         pins_.configure(io_);
         powered_ = true;
     }
@@ -265,7 +271,7 @@ void PianoFingerprint::powerWorker(thread_call_param_t context, thread_call_para
     auto *self = static_cast<PianoFingerprint *>(context);
     {
         Lock lock(self->sessionLock_);
-        self->applyPower(param != nullptr);
+        self->applyPower(reinterpret_cast<uintptr_t>(param) == pianopower::kOn);
     }
     self->acknowledgeSetPowerState();
 }
@@ -363,7 +369,8 @@ IOReturn PianoFingerprint::irqMethod(PianoFingerprintUserClient *client, uint32_
             return kIOReturnSuccess;
         }
         const uint64_t remain = expires - now;
-        const uint32_t interval = pins_.armed && remain > kPollPeriodMs ? kPollPeriodMs : uint32_t(remain);
+        const uint32_t pollPeriod = pins_.level ? kPollActivePeriodMs : kPollIdlePeriodMs;
+        const uint32_t interval = pins_.armed && remain > pollPeriod ? pollPeriod : uint32_t(remain);
         uint64_t deadline;
         clock_interval_to_deadline(interval, NSEC_PER_MSEC, &deadline);
         if (IOLockSleepDeadline(pinsLock_, &pins_, deadline, THREAD_INTERRUPTIBLE) == THREAD_INTERRUPTED)

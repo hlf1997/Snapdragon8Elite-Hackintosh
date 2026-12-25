@@ -3,10 +3,16 @@
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#include <PianoDspMemory.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
+
+extern "C" {
+extern unsigned long gPhysBase, gPhysSize;
+}
 
 #define PIANO_SCM_LOCK_KERNEL 1
 #include <PianoScmLock.h>
@@ -97,6 +103,29 @@ void copyFromIo(void *dst, const void *src, uint32_t size) {
 
 bool secureObject(uint32_t id) { return id > wire::kRoot && !(id & wire::kPrimordial); }
 
+bool overlapsXnuDram(uint64_t pa, uint64_t bytes) {
+    if (!gPhysSize || !bytes || pa > UINT64_MAX - bytes) return true;
+    const uint64_t xnuStart = uint64_t(gPhysBase);
+    const uint64_t xnuEnd = xnuStart + uint64_t(gPhysSize);
+    return pa < xnuEnd && (pa + bytes) > xnuStart;
+}
+
+bool canBorrowCdsp() {
+    uint32_t cdspArg = 0;
+    if (PE_parse_boot_argn("piano-cdsp", &cdspArg, sizeof(cdspArg)) && cdspArg != 0)
+        return false;
+    if (OSDictionary *matching = IOService::serviceMatching("PianoCdsp")) {
+        OSIterator *it = IOService::getMatchingServices(matching);
+        matching->release();
+        if (it) {
+            OSObject *svc = it->getNextObject();
+            it->release();
+            if (svc) return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 IOReturn Qtee::configure(const PianoFpStorageConfig &config) {
@@ -140,11 +169,48 @@ void Qtee::probe() {
     if (!available_) lastResult_ = -ENOTSUP;
 }
 
-bool Qtee::allocate(Region &region, uint32_t bytes, Usage usage) {
+bool Qtee::preallocateTaBuffer(uint32_t bytes) {
+    if (taImageMem_) return true;
+    const uint32_t size = wire::sharedBytes(bytes);
+    if (!size || size > PIANO_FP_IMAGE_MAX) return false;
+    auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous, size, 0xfffffffff000ULL);
+    if (!memory) {
+        IOLog("PianoFingerprint: early TA buffer alloc (%u bytes) failed\n", size);
+        return false;
+    }
+    if (memory->prepare() != kIOReturnSuccess) {
+        memory->release();
+        IOLog("PianoFingerprint: early TA buffer prepare (%u bytes) failed\n", size);
+        return false;
+    }
+    IOByteCount segmentBytes = 0;
+    const auto pa = memory->getPhysicalSegment(0, &segmentBytes, kIOMemoryMapperNone);
+    auto *va = static_cast<uint8_t *>(memory->getBytesNoCopy());
+    if (!pa || (pa & 0xfff) || segmentBytes < size || !va) {
+        memory->complete();
+        memory->release();
+        IOLog("PianoFingerprint: early TA buffer segment invalid (pa=%#llx seg=%llu)\n",
+              static_cast<unsigned long long>(pa), static_cast<unsigned long long>(segmentBytes));
+        return false;
+    }
+    memset(va, 0, size);
+    sync(va, size);
+    taImageMem_ = memory;
+    taImageVa_ = va;
+    taImagePa_ = pa;
+    taImageSize_ = size;
+    taImageBusy_ = false;
+    IOLog("PianoFingerprint: preallocated %u KiB TA buffer at pa=%#llx\n",
+          size / 1024u, static_cast<unsigned long long>(pa));
+    return true;
+}
+
+bool Qtee::allocate(Region &region, uint32_t bytes) {
     if (region.bridged && !region.pinned) return true;
     if (region.inUse() || !bytes || bytes > PIANO_FP_IMAGE_MAX) return false;
     const uint32_t size = wire::sharedBytes(bytes);
-    const bool largeTa = largeTaImage(usage, size);
+    const bool largeTa = (size >= (1024u * 1024u));
     if (largeTa && taImageMem_ && !taImageBusy_ && taImageSize_ >= size) {
         memset(taImageVa_, 0, size);
         sync(taImageVa_, size);
@@ -197,7 +263,7 @@ bool Qtee::allocate(Region &region, uint32_t bytes, Usage usage) {
         lastScm_ = int32_t(result.status);
         lastResult_ = result.status ? 0 : int32_t(result.type);
         bool cached = false;
-        if (largeTa && !taImageMem_ && !taImageBusy_) {
+        if (largeTa && !taImageMem_) {
             taImageMem_ = memory;
             taImageVa_ = va;
             taImagePa_ = pa;
@@ -218,11 +284,11 @@ bool Qtee::allocate(Region &region, uint32_t bytes, Usage usage) {
         }
         return false;
     }
-    // Match PianoCdsp::start, not service registration: the PAS loader may
-    // start asynchronously. Never map its firmware while CDSP is enabled.
-    uint32_t cdspMode = 0;
-    PE_parse_boot_argn("piano-cdsp", &cdspMode, sizeof(cdspMode));
-    if (canBorrowCdsp(usage, size, cdspMode, taImageBusy_)) {
+    // Fallback for large TA images (e.g. 11.7 MiB gfpia.mdt) when XNU contiguous RAM is fragmented:
+    // use the 25 MiB <4 GiB EfiReserved CDSP carveout (PIANO_CDSP_FW_BASE) transiently during TA load,
+    // only when PianoCdsp is inactive and the range does not overlap XNU-managed DRAM.
+    if (largeTa && size <= PIANO_CDSP_FW_BYTES && !taImageBusy_ &&
+        canBorrowCdsp() && !overlapsXnuDram(PIANO_CDSP_FW_BASE, size)) {
         const uint64_t pa = PIANO_CDSP_FW_BASE;
         auto *devMem = IODeviceMemory::withRange(pa, size);
         auto *map = devMem ? devMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
@@ -281,6 +347,10 @@ bool Qtee::allocateLow32(Region &region, uint32_t bytes) {
         return false;
     }
     const uint64_t pa = PIANO_DSP_MEMORY_FINGERPRINT + uint64_t(slot) * kLowSlotBytes;
+    if (overlapsXnuDram(pa, size)) {
+        lastResult_ = -EACCES;
+        return false;
+    }
     auto *devMem = IODeviceMemory::withRange(pa, size);
     auto *map = devMem ? devMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
     if (devMem) devMem->release();
@@ -350,12 +420,12 @@ void Qtee::destroy(Region &region) {
     region.lowSlot = -1;
 }
 
-Qtee::Region *Qtee::makeObject(uint32_t size, Usage usage) {
+Qtee::Region *Qtee::makeObject(uint32_t size, bool requireLow32) {
     reap();
     if (!faulted_) {
         for (auto &region : regions_) {
             if (region.inUse()) continue;
-            const bool ok = usage == Usage::Payload ? allocateLow32(region, size) : allocate(region, size, usage);
+            const bool ok = requireLow32 ? allocateLow32(region, size) : allocate(region, size);
             if (!ok) return nullptr;
             uint32_t id;
             do { id = 0x81000000u | (++objectSerial_ & 0xffffffu); } while (findObject(id, false));
@@ -600,7 +670,7 @@ IOReturn Qtee::load(const PianoFpLoadRequest &req, PianoFpLoadResponse &out) {
         }
         bool ok = !faulted_ && run(wire::ta(loader_, buf, nullptr, object));
         if (!ok && !lastScm_ && !faulted_ && (lastResult_ == 0x17 || lastResult_ == 2) && req.imageBytes) {
-            auto *region = makeObject(req.imageBytes, Usage::TaImage);
+            auto *region = makeObject(req.imageBytes);
             if (region) {
                 if (region->lowMap) {
                     constexpr uint32_t kCopyChunk = 65536u;
@@ -671,7 +741,7 @@ IOReturn Qtee::send(const PianoFpSendRequestData &req, PianoFpSendResponse &out)
         ret = kIOReturnVMError;
     } else if (!wire::validGoodixPayload(req.command, bounce, req.payloadBytes)) {
         ret = kIOReturnBadArgument;
-    } else if (auto *region = makeObject(wire::goodixSpan(req.payloadBytes), Usage::Payload)) {
+    } else if (auto *region = makeObject(wire::goodixSpan(req.payloadBytes), true)) {
         copyToIo(region->va, bounce, req.payloadBytes);
         wire::GoodixCall call(sequence_++, req.localTimeMs, req.command, req.payloadBytes, region->object);
         sync(region->va, region->size);
@@ -726,14 +796,17 @@ void Qtee::shutdown() {
         for (auto &r : regions_) destroy(r);
         destroy(out_);
         destroy(in_);
-        if (taImageMem_ && !taImageBusy_) {
-            taImageMem_->complete();
-            taImageMem_->release();
-            taImageMem_ = nullptr;
-            taImageVa_ = nullptr;
-            taImagePa_ = 0;
-            taImageSize_ = 0;
-        }
+    }
+}
+
+void Qtee::releasePreallocatedTaBuffer() {
+    if (!faulted_ && taImageMem_ && !taImageBusy_) {
+        taImageMem_->complete();
+        taImageMem_->release();
+        taImageMem_ = nullptr;
+        taImageVa_ = nullptr;
+        taImagePa_ = 0;
+        taImageSize_ = 0;
     }
 }
 
