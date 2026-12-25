@@ -158,7 +158,8 @@ static BuckExitTrace gBuckExit{};
 bool gMippsActive = false, gMippsWasAttached = false;
 uint32_t gMippsAttachSeq = 0, gMippsTriedSeq = 0, gMippsUps = 0;
 uint32_t gMippsLastUvdm = 0, gMippsFailCmd = 0, gMippsFailStep = 0, gMippsLastKeyIdx = 0;
-uint64_t gMippsWakeMs = 0;
+uint32_t gMippsAttempts = 0;
+uint64_t gMippsWakeMs = 0, gMippsRetryAtMs = 0;
 uint32_t gPdosLineHash = 0, gPdosLines = 0;
 bool gCpFirst = false;            // charge/mipps2: the armed pump would start from this 5 V (the buck holds its 9 V request)
 // charge/mipps2 (cp-first2: the dmesg ring wrapped and the MiPPS lines were lost; McaPDO1-7 read 0 after the swap back): what the
@@ -212,7 +213,7 @@ void readArgs()
   // details (this tablet's UCSI 1.1 PPM: bmOptionalFeatures 0); without it no PD source ever gets a contract (ChargeContract.h)
   gArgs.pdoMca = bootArg("piano-power-pdo-mca", 0);
   // charge/pd1, the Ubuntu port's buck fast-charge set in the strict session (policy=1), each off by default (the daily 5 V path):
-  // the other 9 V object when the mode's own is missing, the stock 9 V rows, QC2/QC3 9 V, and the 55 degC warm float with its hold
+  // the other 9 V object when the mode's own is missing, the stock 9 V rows, QC2/QC3 9 V, and the 48 degC warm float with its hold
   gArgs.hvOrder = bootArg("piano-power-hv-order", 0) == 1;
   gArgs.hvCaps = bootArg("piano-power-hv-caps", 0) == 1;
   gArgs.hvPdoIcl = bootArg("piano-power-hv-pdo-icl", gArgs.hvCaps ? 1u : 0u) == 1;
@@ -750,11 +751,11 @@ bool PianoPower::start(IOService *provider)
   if (fPolicyOn) {
     note("piano-power-policy=1: ChargePolicy decides the charger writes%s, after msm/adsp/charger_pd is up and the board "
          "configuration is through: input limit by class (SDP 500, CDP 900, DCP 1500, PD its 5 V offer <= 1500 mA), charge current "
-         "by class (<= 1500 mA) derated -300 mA/C above 55 C (500 mA below 15 C or without a temperature), a connector at 60 C -> "
+         "by class (<= 1500 mA) derated -300 mA/C above 48 C (500 mA below 15 C or without a temperature), a connector at 60 C -> "
          "100 mA input, the charger at 85 C -> 500 mA; re-sent on a new charger generation and after a wake",
          gArgs.write ? "" : " for the log only (piano-power-write=0: nothing is sent)");
     if (gArgs.b4pd)
-      note("piano-power-b4pd=1: fixed PD 0x21018=9000, PPS 0x21017=(9000/20)<<16|(mA/50), and QC3 0x2011=9000 are opt-in; QC3 input <=1600 mA; warm-cell FCC derating above 55 C");
+      note("piano-power-b4pd=1: fixed PD 0x21018=9000, PPS 0x21017=(9000/20)<<16|(mA/50), and QC3 0x2011=9000 are opt-in; QC3 input <=1600 mA; warm-cell FCC derating starts at 48 C");
     if (gArgs.rp && gArgs.ramp)
       note("piano-power-rp=1 piano-power-ramp=1: a source without PD that advertises 1.5 or 3.0 A on its Rp is stepped from its class "
            "row to that current, at most %u mA (piano-power-rp-max): 1500, 2000, 2500, 3000, each held 10 s with the bus at 4.65 V or "
@@ -771,7 +772,7 @@ bool PianoPower::start(IOService *provider)
     note("piano-power-kick=%u: %s", gArgs.kick && gArgs.write ? 1u : 0u,
          gArgs.kick && gArgs.write
              ? "the charging restart: when both packs read within 30 mA of 0 on two readings 20 s apart while the bus has 150 mA or "
-               "more to spare under its limit (below 95 %, 30 mV under the float voltage, 15-54 C, the firmware's own enable 1), "
+               "more to spare under its limit (below 95 %, 30 mV under the float voltage, 15-45 C, the firmware's own enable 1), "
                "0x2003 = 0 then 1 and the charge current again; three per attach, 2 min apart"
              : "no charging restart (0x2003 is written 0 only by battery health)");
     note("piano-power-health=%u%s; piano-power-hv=%u%s", gArgs.health ? 1u : 0u,
@@ -789,7 +790,7 @@ bool PianoPower::start(IOService *provider)
     note("charge/pd1 [PianoFastChargeV1]: piano-power-hv-order=%u piano-power-hv-caps=%u piano-power-qc=%u piano-power-fv-hot=%u "
          "(order: mode 1 the fixed 9 V PDO else an APDO, mode 2 the APDO else the PDO; caps: 9 V rows PD 1600/3000, PPS 2500/3500, "
          "QC3 1600/3500, QC2 1200/2600 mA, FCC <= 2 x ICL; qc: 0x2011 9 V for type 5-8 with a non-PD UCSI status; fv-hot: 4060 mV "
-         "from 55 C, held at that float; all within the strict session's gates)", gArgs.hvOrder, gArgs.hvCaps, gArgs.qc, gArgs.fvHot);
+         "from 48 C, held at that float; all within the strict session's gates)", gArgs.hvOrder, gArgs.hvCaps, gArgs.qc, gArgs.fvHot);
     if (gArgs.ownBus)
       note("piano-power-own-bus=1: sourced VBUS is excluded from charging policy and AC reporting [PianoOwnBusGuardV1]");
   }
@@ -1137,6 +1138,16 @@ void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
     if (gCpSess) {
       const piano_cp_adc &a = gCpSess->drv.adc;
       n("CPState", gCpSess->st.state);
+      n("CPExitReason", gCpSess->st.exit_reason);
+      n("CPExitFaults", gCpSess->st.exit_faults);
+      n("CPFaultsAttach", gCpSess->st.faults_this_attach);
+      n("CPErrors", gCpSess->st.errors);
+      n("CPSessions", gCpSess->st.sessions);
+      n("CPSrcKind", gCpSess->st.session_src_kind ? gCpSess->st.session_src_kind : gCpSess->sys.src_kind);
+      n("CPReqMV", gCpSess->st.req_mv);
+      n("CPReqMA", gCpSess->st.req_ma);
+      n("CPTargetIbat", gCpSess->st.ibat_target_ma);
+      n("CPTargetIbus", gCpSess->st.ibus_target_ma);
       n("CPVbusMV", (a.valid & (1u << PIANO_CP_ADC_VBUS)) && a.vbus_mv > 0 ? uint32_t(a.vbus_mv) : 0u);
       n("CPIbusMA", (a.valid & (1u << PIANO_CP_ADC_IBUS)) && a.ibus_ma > 0 ? uint32_t(a.ibus_ma) : 0u);
       n("CPIbatMA", (a.valid & (1u << PIANO_CP_ADC_IBAT)) && a.ibat_ma > 0 ? uint32_t(a.ibat_ma) : 0u);
@@ -1198,7 +1209,8 @@ void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
   n("FastOptions", (fLink.cfg.hv_order ? 1u : 0u) | (fLink.cfg.hv_caps ? 2u : 0u) | (fLink.cfg.qc ? 4u : 0u) |
                    (fLink.cfg.fv_hot ? 8u : 0u));
   {
-    const char *pathLabel = cpOn ? (gCpSess->sys.src_kind == PIANO_CPS_SRC_PPS ? "SC8541 PPS" : "SC8541 QC")
+    const uint8_t cpKind = gCpSess ? (gCpSess->st.session_src_kind ? gCpSess->st.session_src_kind : gCpSess->sys.src_kind) : 0u;
+    const char *pathLabel = cpOn ? (cpKind == PIANO_CPS_SRC_PPS ? "SC8541 PPS" : "SC8541 QC")
                                  : piano_charge_path_name(path);
     OSString *name = OSString::withCString(pathLabel);
     if (name) {d->setObject("ChargePathName", name); name->release();}
@@ -1966,7 +1978,12 @@ void PianoPower::serviceMipps(uint64_t now)
   uint32_t ups = 0;
   const bool pdUp = piano_qrtr_charger_pd(&ups) == SERVREG_STATE_UP;
   const bool attached = fLink.st.attached;
-  if (attached && !gMippsWasAttached) gMippsAttachSeq++;
+  if (attached && !gMippsWasAttached) {
+    gMippsAttachSeq++;
+    gMippsAttempts = 0;
+    gMippsRetryAtMs = 0;
+  }
+  if (!attached || fHandover || fShutdownSeen) gMippsRetryAtMs = 0;
   gMippsWasAttached = attached;
   // the answer to the request in flight: the firmware's, or the owner's timeout (-60)
   if (gMippsActive) {
@@ -1988,7 +2005,14 @@ void PianoPower::serviceMipps(uint64_t now)
   }
   if (!gMippsActive) {
     // never a new attempt while the last one's 0x21002 = 0 is owed or an MCA scan is mid-flight
-    if (!pdUp || fHandover || fShutdownSeen || piano_mipps_cleanup_pending(&gMipps) || !mippsEligibleNow()) return;
+    if (!pdUp || fHandover || fShutdownSeen || piano_mipps_cleanup_pending(&gMipps) || !mippsEligibleNow()) {
+      if (!pdUp || fHandover || fShutdownSeen || (gMippsRetryAtMs && now >= gMippsRetryAtMs)) gMippsRetryAtMs = 0;
+      return;
+    }
+    if (gMippsRetryAtMs && now < gMippsRetryAtMs) {
+      gMippsWakeMs = gMippsRetryAtMs;
+      return;
+    }
     if (gArgs.mcaScan && gMcaScan.active) {
       gMippsWakeMs = now + 20;
       return;
@@ -2006,11 +2030,19 @@ void PianoPower::serviceMipps(uint64_t now)
       gMippsBindStage = 1;
       return;
     }
+    // On hot-plug after boot (now > 60 s), give ADSP 1 s after SNK_Ready to finish
+    // Discover_Identity / Discover_SVIDs (0x2717) so VDM1 does not get a 101 NAK.
+    if (now > 60000u && now >= gMippsStartSince && now - gMippsStartSince < 1000u) {
+      gMippsWakeMs = gMippsStartSince + 1000u;
+      return;
+    }
     uint8_t challenge[16];
     uint32_t pick = 0;
     read_random(challenge, sizeof challenge);
     read_random(&pick, sizeof pick);
     gMippsTriedSeq = gMippsAttachSeq;
+    gMippsRetryAtMs = 0;
+    gMippsAttempts++;
     gMippsLastUvdm = 0; gMippsFailCmd = 0; gMippsFailStep = 0;
     gMippsLastKeyIdx = pick % gMippsKeys.count;
     const int r = piano_mipps_start(&gMipps, &gMippsKeys, gMippsLastKeyIdx, challenge, now);
@@ -2049,10 +2081,23 @@ void PianoPower::serviceMipps(uint64_t now)
     }
     gMippsResultSeen++; gMippsLastError = uint32_t(gMipps.error); gMippsLastVerified = gMipps.verified;
     gMippsLastAdapter = gMipps.adapter_id; gMippsDoneMs = now;
-    note("MiPPS: %s (adapter %#x, key %u, fail cmd=%u step=%u uvdm=%#x): the pump budget %u mA",
-         gMipps.verified ? "verified" : piano_mipps_error_name(gMipps.error),
-         gMipps.adapter_id, gMippsLastKeyIdx + 1, gMippsFailCmd, gMippsFailStep, gMippsLastUvdm,
-         piano_mipps_budget_ma(&gMipps));
+    const bool transientFail = !gMipps.verified && current && pdUp && ups == gMippsUps &&
+                               (gMipps.error == PIANO_MIPPS_E_TIMEOUT || gMipps.error == PIANO_MIPPS_E_IO);
+    const uint32_t maxAttempts = (gMipps.discovered || gMippsLastUvdm == 101u) ? 4u : 2u;
+    if (transientFail && gMippsAttempts < maxAttempts) {
+      gMippsTriedSeq = 0;
+      gMippsRetryAtMs = now + 2000u;
+      gMippsWakeMs = gMippsRetryAtMs;
+      note("MiPPS: %s (adapter %#x, key %u, fail cmd=%u step=%u uvdm=%#x, attempt %u/%u): retrying in 2000 ms",
+           piano_mipps_error_name(gMipps.error), gMipps.adapter_id, gMippsLastKeyIdx + 1, gMippsFailCmd,
+           gMippsFailStep, gMippsLastUvdm, gMippsAttempts, maxAttempts);
+    } else {
+      gMippsRetryAtMs = 0;
+      note("MiPPS: %s (adapter %#x, key %u, fail cmd=%u step=%u uvdm=%#x): the pump budget %u mA",
+           gMipps.verified ? "verified" : piano_mipps_error_name(gMipps.error),
+           gMipps.adapter_id, gMippsLastKeyIdx + 1, gMippsFailCmd, gMippsFailStep, gMippsLastUvdm,
+           piano_mipps_budget_ma(&gMipps));
+    }
   }
 }
 
@@ -2068,6 +2113,11 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   piano_mca_allow_cp(1, S.cfg.qc3);
   PianoCpSys &y = S.sys;
   piano_charge_cp_sys(&fLink.cfg, &fLink.in, &fLink.st, &y);
+  // MiPPS-verified Xiaomi 67W compact profile advertises 6100 mA raw (clamped to 5000 mA in standard PDO encoding):
+  // unlock the full 6000 mA SC8541 pump budget only after MiPPS verification and compact-PDO binding.
+  const bool mippsVerified6A = gMipps.verified && gMipps.cleared && !gMipps.error && gMippsPdos.bound &&
+                               fMca.pdo_raw_ma[0] == 6100u;
+  if (mippsVerified6A && y.src_kind == PIANO_CPS_SRC_PPS && y.apdo_ma < 6000u) y.apdo_ma = 6000u;
   y.now_ms = now;
   if (fLink.st.attached && !S.wasAttached) S.attachSeq++;
   S.wasAttached = fLink.st.attached;
@@ -2098,7 +2148,9 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   const bool pumping = S.st.state >= PIANO_CPS_ENABLING && S.st.state <= PIANO_CPS_STOPPING;
   if (fGauges && now >= S.packsMs + (active ? 700u : 5000u)) {
     S.packs[0] = readGauge(bus);
+    if (!S.packs[0].ok) { IODelay(150); S.packs[0] = readGauge(bus); }
     S.packs[1] = gBuses[1].sda.page.va && gBuses[1].scl.page.va ? readBus(gBuses[1]) : GaugeReading();
+    if (!S.packs[1].ok && gBuses[1].sda.page.va && gBuses[1].scl.page.va) { IODelay(150); S.packs[1] = readBus(gBuses[1]); }
     S.packsMs = now;
   }
   // the board thermistors and the port, on the same clock: PianoThermalAdc polls every period_ms (5 s on piano), so allow
@@ -2112,6 +2164,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   const bool packsOk = S.packs[0].ok && S.packs[1].ok && now - S.packsMs <= (pumping ? 1500u : 10000u);
   y.cells_valid = packsOk ? 1 : 0;
   if (packsOk) {
+    y.gauges_valid = 1;
     y.vbat_min_mv = S.packs[0].voltageMv < S.packs[1].voltageMv ? S.packs[0].voltageMv : S.packs[1].voltageMv;
     const int vmax = S.packs[0].voltageMv > S.packs[1].voltageMv ? S.packs[0].voltageMv : S.packs[1].voltageMv;
     if (vmax > y.vbat_max_mv) y.vbat_max_mv = vmax;   // the fresher, higher reading
@@ -2155,15 +2208,25 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   S.faultsCarry = 0;
   gCpFaults |= S.drv.faults;
   S.drv.adc = piano_cp_adc{};
-  if (cp.switching() || pumping) cp.readAdc(bus, &S.drv.adc);
+  const bool needAdc = cp.switching() || pumping || S.st.state == PIANO_CPS_SET_START;
+  if (needAdc) cp.readAdc(bus, &S.drv.adc);
+  // During SET_START / OPENING / CC / CV, feed SC8541's live I2C VBUS ADC directly so
+  // SET_START / up_confirmed never time out waiting for PianoMca's slower poll cycle.
+  if (S.st.state >= PIANO_CPS_SET_START && S.st.state <= PIANO_CPS_CV &&
+      (S.drv.adc.valid & (1u << PIANO_CP_ADC_VBUS)) && S.drv.adc.vbus_mv >= 4000) {
+    y.bus_valid = 1;
+    y.vbus_mv = S.drv.adc.vbus_mv;
+  }
   // MiPPS: done/verified/budget from the engine; not eligible (off, no key, not a PD source above 5 V, a start refused) = done,
   // unverified, 5000
   const bool mippsOn = gArgs.mipps && gMippsKeys.count;
   S.cfg.mipps = mippsOn ? 1 : 0;
+  const bool retryPending = gMippsRetryAtMs != 0 && gMippsAttachSeq != 0 && gMippsTriedSeq != gMippsAttachSeq;
   const bool tried = gMippsTriedSeq == gMippsAttachSeq && gMippsAttachSeq;
-  const bool willRun = mippsOn && (gMippsActive || (tried && gMipps.state == PIANO_MIPPS_DONE) || (!tried && mippsEligibleNow()));
+  const bool willRun = mippsOn && (gMippsActive || retryPending || (tried && gMipps.state == PIANO_MIPPS_DONE) || (!tried && mippsEligibleNow()));
   piano_mipps_fill_cp_in(&gMipps, willRun ? 1 : 0, &S.drv);
-  y.mipps_cleanup_pending = gMippsActive && piano_mipps_cleanup_pending(&gMipps);
+  if (retryPending) { S.drv.mipps_done = 0; S.drv.mipps_verified = 0; }
+  y.mipps_cleanup_pending = (gMippsActive && piano_mipps_cleanup_pending(&gMipps)) || retryPending;
   const uint8_t was = S.st.state;
   // charge/mipps2 ladder: an idle armed pump that would start from this confirmed 5 V goes before the buck's 9 V (Ubuntu's order)
   gCpFirst = gOtgDecision.allowCpSession && !dpMuxHolds &&
@@ -2190,14 +2253,22 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   }
   if (p.out.req_valid & PIANO_CP_REQ_PPS) {
     // charge/mipps2 ladder: a PPS word only for an APDO the latest 0x21011 list advertises (position true), never another object
-    const unsigned object = piano_charge_listed_object(&fLink.in, 1, p.out.pps_mv, p.out.pps_ma);
+    const uint32_t checkMa = (mippsVerified6A && p.out.pps_ma > 5000u && p.out.pps_ma <= 6000u) ? 5000u : p.out.pps_ma;
+    const unsigned object = piano_charge_listed_object(&fLink.in, 1, p.out.pps_mv, checkMa);
+    bool queuedOk = false;
     if (!object) {
       gLadderRefusedPps++;
       note("ladder: PPS %u mV %u mA refused: no advertised APDO covers it (refusal %u)", p.out.pps_mv, p.out.pps_ma, gLadderRefusedPps);
     } else if (piano_cp_write_allowed(&S.cfg, PIANO_CHG_PPS, p.pps_word, 4) && piano_mca_queue(&fMca, PIANO_MCA_PPS, p.pps_word, 4) == 0) {
       S.ppsPending = true; S.ppsWord = p.pps_word; S.reqMs = now;
+      queuedOk = true;
     } else {
       note("cp session: PPS %u mV %u mA not queued", p.out.pps_mv, p.out.pps_ma);
+    }
+    if (!queuedOk && S.ppsTaken && S.st.req_word != S.ppsTaken) {
+      S.st.req_word = S.ppsTaken;
+      S.st.req_mv = (S.ppsTaken >> 16) * 20u;
+      S.st.req_ma = (S.ppsTaken & 0xffffu) * 50u;
     }
   }
   if (p.out.req_valid & PIANO_CPS_REQ_QC_PULSE) {
@@ -2214,6 +2285,17 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
     if (S.st.state == PIANO_CPS_BUCK_HOLD && was != PIANO_CPS_BUCK_HOLD) fLink.requestDecision();
     note("cp session: %s -> %s, events %#x, ibat target %u mA, bus target %u mA, exit %s (faults %#x)", piano_cp_state_name(was),
          piano_cp_state_name(S.st.state), p.events, p.ibat_target_ma, p.ibus_target_ma, piano_cp_exit_name(p.exit_reason), p.exit_faults);
+    if ((p.events & PIANO_CPS_EV_ERROR) || p.exit_reason != PIANO_CPS_EXIT_NONE) {
+      note("cp diag: req=%u/%u word=%#x taken=%#x vpend=%u cvalid=%u cpps=%u cmv=%u cma=%u rdo=%#x cerr=%d busv=%u vbus=%d adcvbus=%d adcibus=%d adcibat=%d tdie=%d vbat=%d/%d ibat=%d/%d faults=%#x",
+           S.st.req_mv, S.st.req_ma, S.st.req_word, y.pps_taken_word, unsigned(y.volt_pending),
+           unsigned(y.contract_valid), unsigned(y.contract_pps), y.contract_mv, y.contract_ma,
+           fContract.rdo, fContract.last_error, unsigned(y.bus_valid), y.vbus_mv,
+           (S.drv.adc.valid & (1u << PIANO_CP_ADC_VBUS)) ? S.drv.adc.vbus_mv : -1,
+           (S.drv.adc.valid & (1u << PIANO_CP_ADC_IBUS)) ? S.drv.adc.ibus_ma : -1,
+           (S.drv.adc.valid & (1u << PIANO_CP_ADC_IBAT)) ? S.drv.adc.ibat_ma : -1,
+           (S.drv.adc.valid & (1u << PIANO_CP_ADC_TDIE)) ? S.drv.adc.tdie_dc : -1,
+           y.vbat_min_mv, y.vbat_max_mv, y.ibat_a_ma, y.ibat_b_ma, S.drv.faults);
+    }
   }
   S.nextMs = now + (S.st.state == PIANO_CPS_IDLE || S.st.state == PIANO_CPS_LATCHED ? 1000u : 100u);
 }
@@ -2780,7 +2862,8 @@ void PianoPower::pumpMca(uint64_t now)
   if (fPolicyOn) {
     const bool fresh = piano_contract_fresh(&fContract, now);
     if ((fContractWasFresh && !fresh) || fContractSeenGeneration != fContract.generation) {
-      fLink.cancelQueued(fMca);
+      const bool cpOwns = gCpSess && gCpSess->plan.owns_volt && fContract.connected && fContract.sink && fContract.pd;
+      fLink.cancelQueued(fMca, cpOwns);
       fLink.requestDecision();
       stepPolicy(now);
     }
@@ -2985,8 +3068,10 @@ void PianoPower::serviceMca(uint64_t now)
       fMca.events &= ~uint32_t(McaEvWrite);
       fLink.answered(fMca, now);
       cpAnswered();
-      if (fMca.last_result == 0 && (fMca.last_property == PIANO_MCA_PPS || fMca.last_property == PIANO_MCA_PD_FIXED) && gArgs.ucsi)
-        piano_contract_refresh(&fContract);
+      if (fMca.last_result == 0 && (fMca.last_property == PIANO_MCA_PPS || fMca.last_property == PIANO_MCA_PD_FIXED)) {
+        if (gArgs.ucsi) piano_contract_refresh(&fContract);
+        if (fCycleDue > now + 250u) fCycleDue = now + 250u;
+      }
     }
     if (r == McaLateWritten) {
       // the answer to a write already counted as "no answer": the firmware took (or refused) it after all
@@ -3061,7 +3146,11 @@ void PianoPower::serviceMca(uint64_t now)
   if (fUcsiDue && now >= fUcsiDue) {piano_mca_ucsi_timeout(&fMca); fUcsiDue = 0;}
   if (gArgs.mcaScan && gMcaScan.done) finishMcaScan();
   if (gMippsActive) serviceMipps(now);
-  if (now >= fCycleDue && !gMippsActive) {piano_mca_refresh(&fMca); fCycleDue = now + 5000;}
+  if (now >= fCycleDue && !gMippsActive) {
+    piano_mca_refresh(&fMca);
+    const bool cpActive = gCpSess && gCpSess->st.state >= PIANO_CPS_BUCK_HOLD && gCpSess->st.state <= PIANO_CPS_STOPPING;
+    fCycleDue = now + (cpActive ? 1000u : 5000u);
+  }
   serviceMcaScan(now);
   stepPolicy(now);
   pumpMca(now);
@@ -3445,11 +3534,12 @@ void PianoPower::stepPolicy(uint64_t now)
       fLink.st.volt_want_value == piano_charge_pps_word(9000, 1600));
   v.compactNineSeen = v.compactPps && (gMippsPdos.cooledReturn(fLink.st) || v.compactAwaiting || v.compactReduced) && !gMippsActive && gMipps.verified &&
       gMipps.cleared && !gMipps.error && gMippsTriedSeq == gMippsAttachSeq;
-  v.mippsBusy = gMippsActive || piano_mipps_cleanup_pending(&gMipps);
+  const bool mippsRetryPending = gMippsRetryAtMs != 0 && gMippsAttachSeq != 0 && gMippsTriedSeq != gMippsAttachSeq;
+  v.mippsBusy = gMippsActive || piano_mipps_cleanup_pending(&gMipps) || mippsRetryPending;
   // charge/mipps2 ladder: MiPPS will run on this attach (eligible, not yet tried): the buck asks no 9 V before it (Ubuntu's order)
   v.cpFirst = gCpFirst && gCpSess && gCpHook;
   v.mippsPending = gArgs.mipps && gMippsKeys.count && gCpSess && !(gMippsTriedSeq == gMippsAttachSeq && gMippsAttachSeq) &&
-                   mippsEligibleNow();
+                   (mippsRetryPending || mippsEligibleNow());
   PortState port;
   piano_board_temps board;
   piano_skin_temps skin{};
@@ -3667,6 +3757,7 @@ void PianoPower::run()
     if (const uint64_t cpDue = gCpHook ? gCpHook->nextDeadline() : 0) if (cpDue < next) next = cpDue;
     if (gCpSess && fPolicyOn && gCpSess->nextMs && gCpSess->nextMs < next) next = gCpSess->nextMs;
     if (gMippsActive) {const uint64_t w = (gMippsAux.wanted && !fMca.in_flight) ? now : (gMippsWakeMs > now ? gMippsWakeMs : now + 10); if (w < next) next = w;}
+    else if (gMippsRetryAtMs) {const uint64_t w = gMippsRetryAtMs > now ? gMippsRetryAtMs : now + 50; if (w < next) next = w;}
     if (fHandover && !fHandoverAcked && fHandoverUntil < next) next = fHandoverUntil;
     if (fShutdownSeen && !fPolicyEnded && fShutdownUntil < next) next = fShutdownUntil;
     const uint32_t wait = next > now ? uint32_t(next - now < 60000 ? next - now : 60000) : 1;
