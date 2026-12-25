@@ -10,7 +10,10 @@
 
 struct Round {
     uint32_t mask, operation, step, remaining, status, fid;
-    uint32_t challenge = 0;
+    uint64_t challenge = 0;
+    uint8_t hat_version = 0;
+    uint64_t auth_id = 0x353491342d4202c2ULL;
+    uint32_t auth_type = 0;
 };
 struct Wait {
     unsigned count, level, flags;
@@ -21,7 +24,8 @@ struct Fixture {
     std::vector<unsigned> selectors, commands, events;
     std::vector<Round> rounds;
     std::vector<Wait> waits;
-    unsigned sequence = 0, generation = 7, count = 0, level = 0, init_index = 0;
+    uint64_t sequence = 0;
+    unsigned generation = 7, count = 0, level = 0, init_index = 0;
     unsigned round_index = 0, wait_index = 0, failed_command = 0;
     unsigned held_level = 0, timeout_count = 0;
     uint64_t clock = 0;
@@ -33,8 +37,15 @@ struct Fixture {
     static uint32_t get(const uint8_t *p) {
         return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
     }
+    static uint64_t get64(const uint8_t *p) {
+        return uint64_t(get(p)) | (uint64_t(get(p + 4)) << 32);
+    }
     static void put(uint8_t *p, uint32_t v) {
         for (unsigned i = 0; i < 4; ++i) p[i] = uint8_t(v >> (8 * i));
+    }
+    static void put64(uint8_t *p, uint64_t v) {
+        put(p, uint32_t(v));
+        put(p + 4, uint32_t(v >> 32));
     }
     static bool read(void *ctx, const char *path, uint32_t maximum, uint8_t **data, uint32_t *bytes) {
         auto &f = *static_cast<Fixture *>(ctx);
@@ -82,7 +93,7 @@ struct Fixture {
                 break;
             case 1010:
                 assert(req.payloadBytes == 0x80 && get(p + 0x6c) == 0 && get(p + 0x78) == UINT32_MAX);
-                sequence = get(p + 0x70);
+                sequence = get64(p + 0x70);
                 break;
             case 1012:
                 assert(req.payloadBytes == 0x78 && get(p + 0x70) == fid);
@@ -99,10 +110,11 @@ struct Fixture {
             case 1016: {
                 assert(req.payloadBytes == GF_IRQ_BYTES && round_index < rounds.size());
                 auto round = rounds[round_index];
-                assert(get(p + 0xa8) == 0x200 && get(p + 0x2c5) == 0x02000000);
+                assert(get(p + 0xa8) == 0x200);
                 if (!round_index || (rounds[round_index - 1].step != 2 &&
                     rounds[round_index - 1].step != 4 && rounds[round_index - 1].step != 8)) {
                     assert(get(p + 0x98) == 1 && !p[0x79]);
+                    for (unsigned i = 0; i < 0x45; ++i) assert(!p[0x2ac + i]);
                 } else {
                     auto previous = rounds[round_index - 1].step;
                     assert(get(p + 0x98) == previous && p[0x79] == 0x5a);
@@ -120,9 +132,10 @@ struct Fixture {
                 p[0x79] = 0x5a;
                 p[0x2f4] = 0x55;
                 if (round.challenge) {
-                    put(p + 0x2ad, round.challenge == 1 ? sequence : round.challenge);
-                    p[0x2bd] = 1;
-                    p[0x2d1] = 1;
+                    p[0x2ac] = round.hat_version;
+                    put64(p + 0x2ad, round.challenge == 1 ? sequence : round.challenge);
+                    put64(p + 0x2bd, round.auth_id);
+                    put(p + 0x2c5, round.auth_type);
                 }
                 out.commandStatus = round.status;
                 break;
@@ -259,24 +272,49 @@ static void enroll_and_delete() {
 }
 
 static void verify_and_cancel() {
+    constexpr uint64_t kChallenge = 0x1c6abe0297d92d53ULL;
     Fixture f;
     f.init();
     f.edge();
-    f.rounds = {{2,2,8,0,0,0}, {0x80,2,7,0,0,f.fid,1}};
+    // Real-hardware macOS HAT: version==0, full 64-bit challenge, non-zero auth_id, auth_type==0, zero HMAC.
+    f.rounds = {{2,2,8,0,0,0}, {0x80,2,7,0,0,f.fid,1,0,0x353491342d4202c2ULL,0}};
     GfFinger finger;
-    assert(gf_verify(&f.engine, 2000, 0x3456, Fixture::go, nullptr, &f, &finger) == GF_OK);
-    assert(finger.fid == f.fid && f.sequence == 0x3456 && f.commands.back() == 1009);
+    assert(gf_verify(&f.engine, 2000, kChallenge, Fixture::go, nullptr, &f, &finger) == GF_OK);
+    assert(finger.fid == f.fid && f.sequence == kChallenge && f.commands.back() == 1009);
     for (unsigned i = 0; i < 0x45; ++i) assert(!f.engine.irq_payload[0x2ac + i]);
+    // KeyMint-populated HAT (auth_type == BE 2) is also accepted.
+    Fixture km;
+    km.init();
+    km.edge();
+    km.rounds = {{0x80,2,7,0,0,f.fid,1,0,0x353491342d4202c2ULL,0x02000000u}};
+    assert(gf_verify(&km.engine, 2000, kChallenge, nullptr, nullptr, nullptr, &finger) == GF_OK);
     Fixture mismatch;
     mismatch.init();
     mismatch.edge();
     mismatch.rounds = {{0x80,2,7,0,1064,0}};
     assert(gf_verify(&mismatch.engine, 2000, 0, nullptr, nullptr, nullptr, &finger) == GF_NO_MATCH);
+    // Mismatched upper 32 bits of 64-bit challenge must fail.
     Fixture replay;
     replay.init();
     replay.edge();
-    replay.rounds = {{0x80,2,7,0,0,f.fid,0x1111}};
-    assert(gf_verify(&replay.engine, 2000, 0x2222, nullptr, nullptr, nullptr, &finger) == GF_PROTOCOL);
+    replay.rounds = {{0x80,2,7,0,0,f.fid,kChallenge ^ (1ULL << 40)}};
+    assert(gf_verify(&replay.engine, 2000, kChallenge, nullptr, nullptr, nullptr, &finger) == GF_PROTOCOL);
+    // Non-zero HAT version, zero authenticator_id, and bogus authenticator_type must fail.
+    Fixture bad_ver;
+    bad_ver.init();
+    bad_ver.edge();
+    bad_ver.rounds = {{0x80,2,7,0,0,f.fid,1,1,0x353491342d4202c2ULL,0}};
+    assert(gf_verify(&bad_ver.engine, 2000, kChallenge, nullptr, nullptr, nullptr, &finger) == GF_PROTOCOL);
+    Fixture zero_auth;
+    zero_auth.init();
+    zero_auth.edge();
+    zero_auth.rounds = {{0x80,2,7,0,0,f.fid,1,0,0,0}};
+    assert(gf_verify(&zero_auth.engine, 2000, kChallenge, nullptr, nullptr, nullptr, &finger) == GF_PROTOCOL);
+    Fixture bad_type;
+    bad_type.init();
+    bad_type.edge();
+    bad_type.rounds = {{0x80,2,7,0,0,f.fid,1,0,0x353491342d4202c2ULL,0x01000000u}};
+    assert(gf_verify(&bad_type.engine, 2000, kChallenge, nullptr, nullptr, nullptr, &finger) == GF_PROTOCOL);
     Fixture stop;
     stop.init();
     stop.edge();

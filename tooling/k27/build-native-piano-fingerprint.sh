@@ -19,6 +19,16 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoFingerprint \
     -I "$P" -I "$PIANO_K27_TREE/out/k27/xnu/osfmk" -I "$PIANO_K27_TREE/out/x12377/storage-abi/include" \
     --obj "${K27_OBJ:-k27-native-obj}"
 
+if [ -z "${K27_KERNEL:-}" ]; then
+    for cand in "$PIANO_K27_TREE/out/k27/xnu/kernel.development.t8112" \
+                "$PIANO_K27_TREE/out/k27/kernel.macho" \
+                "$PIANO_K27_TREE/kernel.macho"; do
+        if [ -f "$cand" ]; then
+            K27_KERNEL="$cand"
+            break
+        fi
+    done
+fi
 if [ -n "${K27_KERNEL:-}" ]; then
     # PianoA830 exports the shared SCM and DRV-2 lock words.
     python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$K27_KERNEL" \

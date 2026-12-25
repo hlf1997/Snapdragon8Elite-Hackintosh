@@ -2,7 +2,6 @@
 #pragma once
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
-#include "PianoFingerprintMemory.h"
 #include "PianoFingerprintStorage.h"
 
 namespace pianofp {
@@ -10,6 +9,8 @@ namespace pianofp {
 class Qtee {
 public:
     void setVerbose(bool enabled) { verbose_ = enabled; }
+    bool preallocateTaBuffer(uint32_t bytes = 12u * 1024u * 1024u);
+    void releasePreallocatedTaBuffer();
     IOReturn configure(const PianoFpStorageConfig &);
     void probe();
     void init();
@@ -60,9 +61,9 @@ private:
     int32_t lastScm_ = 0, lastResult_ = 0;
     bool available_ = false, faulted_ = false, controllerReady_ = false, verbose_ = false;
 
-    bool allocate(Region &, uint32_t size, Usage usage = Usage::Shared);
+    bool allocate(Region &, uint32_t size);
     bool allocateLow32(Region &, uint32_t size);
-    Region *makeObject(uint32_t size, Usage usage = Usage::Shared);
+    Region *makeObject(uint32_t size, bool requireLow32 = false);
     Region *findObject(uint32_t object, bool mapping);
     void releaseLocal(uint32_t object);
     void releaseRemote(uint32_t object);

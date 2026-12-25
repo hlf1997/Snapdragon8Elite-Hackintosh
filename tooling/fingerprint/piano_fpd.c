@@ -48,6 +48,7 @@ typedef struct {
     int fd;
     uid_t peer, actor;
     unsigned epoch, lock_epoch;
+    bool is_lock;
     atomic_bool cancelled;
 } Task;
 static Task *active;
@@ -58,6 +59,15 @@ static uint64_t now_ms(void) {
 static bool same_owner(void) {
     uuid_t current;
     return !mbr_uid_to_uuid(owner, current) && !uuid_compare(owner_uuid, current);
+}
+static bool dir_safe(const char *path) {
+    struct stat st;
+    return !lstat(path, &st) && S_ISDIR(st.st_mode) && !st.st_uid && !(st.st_mode & 0022);
+}
+static bool storage_tree_safe(void) {
+    return dir_safe("/private/var/piano") &&
+           dir_safe("/private/var/piano/fingerprint") &&
+           dir_safe("/private/var/piano/fingerprint/bin");
 }
 static bool read_owner(void) {
     int fd = open(OWNER_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -120,14 +130,17 @@ static bool emit(Task *task, FpReply reply) {
     reply.version = FP_VERSION;
     return fp_write_packet(task->fd, &reply, sizeof(reply), 750);
 }
-static bool keep_going(void *opaque) {
-    Task *task = opaque;
+static bool keep_going_base(Task *task) {
     return !atomic_load(&sleeping) && task->epoch == atomic_load(&power_epoch) &&
            !atomic_load(&task->cancelled) && !fp_disconnected(task->fd);
 }
+static bool keep_going(void *opaque) {
+    Task *task = opaque;
+    return keep_going_base(task) && !atomic_load(&screen_locked);
+}
 static bool keep_going_lock(void *opaque) {
     Task *task = opaque;
-    return keep_going(task) && task->lock_epoch == atomic_load(&lock_epoch);
+    return keep_going_base(task) && task->lock_epoch == atomic_load(&lock_epoch);
 }
 static void progress(void *opaque, GfEvent event) {
     Task *task = opaque;
@@ -221,7 +234,8 @@ static FpCode enumerate(FpDb *db, FpReply *reply, size_t *count) {
     return FP_SUCCESS;
 }
 static FpCode verify(Task *task, FpDb *db, bool sudo_auth, FpReply *reply) {
-    if (!db->count || (sudo_auth && (!(db->flags & FP_SUDO_ENABLED) || !pam_installed()))) return FP_DENIED;
+    if (!db->count || !console_owner() || atomic_load(&screen_locked) ||
+        (sudo_auth && (!(db->flags & FP_SUDO_ENABLED) || !pam_installed()))) return FP_DENIED;
     uint64_t challenge = sudo_auth ? new_challenge() : 0;
     if (!emit(task, (FpReply){.frame = FP_PROMPT, .message = "Touch the fingerprint sensor."}))
         return FP_CANCELLED;
@@ -229,7 +243,8 @@ static FpCode verify(Task *task, FpDb *db, bool sudo_auth, FpReply *reply) {
     GfResult r = gf_verify(&engine, sudo_auth ? 8000 : 25000, challenge, keep_going,
                            sudo_auth ? NULL : progress, task, &matched);
     if (r != GF_OK) return report_gf(r, reply);
-    if (!keep_going(task) || !same_owner()) return FP_CANCELLED;
+    if (!keep_going(task) || !same_owner() || !console_owner() || atomic_load(&screen_locked))
+        return FP_CANCELLED;
     FpRecord *finger = fp_db_find(db, matched);
     if (!finger) return FP_NO_MATCH;
     if (!sudo_auth) {
@@ -404,6 +419,11 @@ static void *serve(void *descriptor) {
             if (prev != locked) {
                 atomic_fetch_add(&lock_epoch, 1);
             }
+            if (locked) {
+                pthread_mutex_lock(&operation);
+                if (active && !active->is_lock) atomic_store(&active->cancelled, true);
+                pthread_mutex_unlock(&operation);
+            }
             if (!locked) {
                 unsigned cur_lock = atomic_load(&lock_epoch);
                 if (!pthread_mutex_trylock(&hardware)) {
@@ -415,15 +435,27 @@ static void *serve(void *descriptor) {
             }
         }
     } else if (reply.code == FP_SUCCESS) {
-        if (pthread_mutex_trylock(&hardware)) reply.code = FP_BUSY;
+        bool locked_hw = pthread_mutex_trylock(&hardware) == 0;
+        if (!locked_hw && req.action == FP_LOCK_VERIFY) {
+            pthread_mutex_lock(&operation);
+            if (active && !active->is_lock) atomic_store(&active->cancelled, true);
+            pthread_mutex_unlock(&operation);
+            for (int wait_i = 0; !locked_hw && wait_i < 25; ++wait_i) {
+                usleep(20000);
+                locked_hw = pthread_mutex_trylock(&hardware) == 0;
+            }
+        }
+        if (!locked_hw) reply.code = FP_BUSY;
         else {
             task.actor = (req.action == FP_SUDO_VERIFY || req.action == FP_LOCK_VERIFY) ? owner : task.peer;
+            task.is_lock = (req.action == FP_LOCK_VERIFY);
             pthread_mutex_lock(&operation);
             active = &task;
             pthread_mutex_unlock(&operation);
             reply.code = perform(&task, &req, &reply);
-            if ((req.action == FP_SUDO_VERIFY || req.action == FP_LOCK_VERIFY) &&
-                reply.code == FP_SUCCESS && !keep_going(&task))
+            if (req.action == FP_SUDO_VERIFY && reply.code == FP_SUCCESS && !keep_going(&task))
+                reply.code = FP_CANCELLED;
+            else if (req.action == FP_LOCK_VERIFY && reply.code == FP_SUCCESS && !keep_going_lock(&task))
                 reply.code = FP_CANCELLED;
             pthread_mutex_lock(&operation);
             active = NULL;
@@ -492,8 +524,8 @@ static void maintain(void) {
 
 int main(void) {
     openlog("piano-fpd", LOG_PID, LOG_AUTH);
-    if (geteuid() || !read_owner()) {
-        syslog(LOG_ERR, "A root-provisioned local fingerprint owner is required");
+    if (geteuid() || !storage_tree_safe() || !read_owner()) {
+        syslog(LOG_ERR, "Root-owned /private/var/piano/fingerprint directory chain and owner file are required");
         return 1;
     }
     int *listeners = NULL;
