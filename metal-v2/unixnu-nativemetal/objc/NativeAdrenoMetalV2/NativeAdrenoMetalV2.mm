@@ -27218,6 +27218,23 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
             if (sLoad == NM_LOAD_ACTION_LOAD) sLoad = NM_LOAD_ACTION_DONT_CARE;
             if (sStore == NM_STORE_ACTION_STORE) sStore = NM_STORE_ACTION_DONT_CARE;
         }
+        // A separate or stencil-only attachment must reference the S8 plane, not
+        // the start of the combined allocation. Shared depth/stencil is split below.
+        if (stex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+            stex->_layout == NM_LAYOUT_TILED_6_3 && (!depth0Tex || stencilAtt.texture != depthRawTex)) {
+            const MTLTextureType viewType = stex->_hwSampleCount > 1u ? MTLTextureType2DMultisample : MTLTextureType2D;
+            id view = [stex newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8
+                                              textureType:viewType
+                                                   levels:NSMakeRange(0, 1)
+                                                   slices:NSMakeRange(0, 1)];
+            if (![view isKindOfClass:[NMV2Texture class]]) {
+                NMV2_LOCK(self) {
+                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"D32S8 stencil plane view targeting failed");
+                }
+                return nil;
+            }
+            stex = (NMV2Texture *)view;
+        }
         if (depth0Tex != nil) {
             // Pass D1/D2 P1: Compare raw texture/level/slice identity so non-zero mip/slice subviews match!
             // Also collapse an X32_Stencil8 plane view of the same Depth32Float_Stencil8 parent texture.
@@ -41658,6 +41675,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                     if (!vr.inputs[k].sysval && vr.inputs[k].location == (uint32_t)a) {
                         const uint32_t cmask = vr.inputs[k].compmask & 0xFu;
                         attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cmask << 8u);
+                        // Only the A830 VFD accepts bit 12 for integer-to-float conversion.
+                        if (nm_v2_state_chip_id(st) == NM_ADRENO830_CHIP_ID && vr.inputs[k].interp_mode != 0u)
+                            attrDstRegid |= 1u << 12u;
                         foundAttr = YES;
                         break;
                     }
