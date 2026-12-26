@@ -366,7 +366,7 @@ void piano_mipps_reply(PianoMipps *m, uint64_t now_ms, int status, const uint8_t
                 return;
             }
             if (now_ms < m->deadline_ms) { m->sub = V_PAUSE; m->wait_until_ms = now_ms + PIANO_MIPPS_POLL_MS; return; }
-            if (++m->attempt < 2) { m->sub = V_WRITE; m->wait_until_ms = now_ms + 50u; return; }   /* one resend with settle */
+            if (++m->attempt < 3) { m->sub = V_WRITE; m->wait_until_ms = now_ms + 50u; return; }   /* two resends with settle */
             if (m->state == PIANO_MIPPS_RUNNING) { m->verified = 0; goto_finish(m, PIANO_MIPPS_E_TIMEOUT); }
             else { m->step = F_CLEAR; m->sub = V_WRITE; }
             return;

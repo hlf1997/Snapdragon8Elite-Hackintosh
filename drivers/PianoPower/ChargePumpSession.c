@@ -158,10 +158,12 @@ uint32_t piano_cp_ibat_target(const PianoCpConfig *c, const PianoCpSys *sys, con
     ci.cell_ma_max = iabs(sys->ibat_a_ma) > iabs(sys->ibat_b_ma) ? sys->ibat_a_ma : sys->ibat_b_ma;
     ci.apdo_ma = ibus_budget_for(sys, drv, s, vbus_mv);
     ci.vbus_mv = vbus_mv;
+    ci.thermal_high = c->thermal_high;
     uint32_t ma = piano_charge_cp_ibat_ma(&ci, &s->curve);
     if (qc_kind(kind)) ma = umin(ma, qc_ibat_ma(kind));
     ma = umin(ma, PIANO_CPS_IBAT_MAX_MA);
-    ma = umin(ma, 2u * PIANO_CPS_STAGE_IBUS_MA);
+    const uint32_t stage_ibus = c->thermal_high ? PIANO_CP_BUDGET_VERIFIED_MA : PIANO_CPS_STAGE_IBUS_MA;
+    ma = umin(ma, 2u * stage_ibus);
     ma = umin(ma, s->derate_ma);
     return ma;
 }
@@ -340,7 +342,8 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
     if (!d->present) return PIANO_CPS_EXIT_LOST;
     if (y->health_hold) return PIANO_CPS_EXIT_HEALTH;
     if (!y->gauges_valid || !y->cells_valid) return PIANO_CPS_EXIT_GAUGE;
-    if (dc_floor(y->t_cool_dc) < PIANO_CPS_TBAT_EXIT_MIN || dc_ceil(y->t_warm_dc) >= PIANO_CPS_TBAT_EXIT_MAX)
+    const int32_t tbat_exit_max = x->c->thermal_high ? 55 : PIANO_CPS_TBAT_EXIT_MAX;
+    if (dc_floor(y->t_cool_dc) < PIANO_CPS_TBAT_EXIT_MIN || dc_ceil(y->t_warm_dc) >= tbat_exit_max)
         return PIANO_CPS_EXIT_TBAT;
     if (!y->conn_valid || dc_ceil(y->t_conn_dc) >= PIANO_CPS_CONN_MAX_C) return PIANO_CPS_EXIT_CONN;
     if (iabs(y->ibat_a_ma) >= PIANO_CPS_CELL_OCP_MA || iabs(y->ibat_b_ma) >= PIANO_CPS_CELL_OCP_MA) return PIANO_CPS_EXIT_CELL_OCP;
@@ -390,7 +393,8 @@ static int may_start(Ctx *x)
     if (y->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV || y->vbat_max_mv <= 0 ||
         y->vbat_max_mv >= PIANO_CPS_VBAT_START_MAX_MV - START_HYS_MV || y->vbat_max_mv >= cv_mv(c) - CV_ENTER_MV)
         return 0;
-    if (dc_floor(y->t_cool_dc) < PIANO_CPS_TBAT_START_MIN || dc_ceil(y->t_warm_dc) > PIANO_CPS_TBAT_START_MAX) return 0;
+    const int32_t tbat_start_max = c->thermal_high ? 53 : PIANO_CPS_TBAT_START_MAX;
+    if (dc_floor(y->t_cool_dc) < PIANO_CPS_TBAT_START_MIN || dc_ceil(y->t_warm_dc) > tbat_start_max) return 0;
     if (!y->conn_valid || dc_ceil(y->t_conn_dc) >= PIANO_CPS_CONN_MAX_C) return 0;
     if (adc_has(d, PIANO_CP_ADC_TDIE) && dc_ceil(d->adc.tdie_dc) >= PIANO_CPS_TDIE_START_MAX) return 0;
     if (iabs(y->ibat_a_ma) >= PIANO_CPS_CELL_OCP_MA || iabs(y->ibat_b_ma) >= PIANO_CPS_CELL_OCP_MA) return 0;

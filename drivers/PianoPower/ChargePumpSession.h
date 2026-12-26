@@ -71,6 +71,7 @@ typedef struct {
     uint8_t soc_entry_max;   /* start only below this charge, % (0: 91, the stock gate); piano_charge_cp_sys() lowers it to the
                               * health limit's stop - 3 while that limit is on */
     uint8_t mipps;           /* the MiPPS engine runs on this boot: the session waits for drv->mipps_done (else 5 A, no wait) */
+    uint8_t thermal_high;    /* opt-in 55 degC JEITA envelope (start <= 53 degC, exit >= 55 degC, 67 W curve; default 0) */
 } PianoCpConfig;
 
 /* the system side of one call (the buck policy, the gauges, the source); piano_charge_cp_sys() fills it from ChargePolicy */

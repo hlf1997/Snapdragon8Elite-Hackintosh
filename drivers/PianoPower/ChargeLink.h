@@ -49,6 +49,8 @@ struct LinkOptions {
   bool fvHot = false;              // piano-power-fv-hot: 4060 mV from 48 degC and the warm hold (cfg.fv_hot)
   bool ownBus = false;             // piano-power-own-bus: our own VBUS (a USB device on the port) is no source (cfg.own_bus)
   bool hvPdoStep = false;          // piano-power-hv-pdo-icl: guarded Fixed-9V Source-PDO stepping above RDO (cfg.hv_pdo_step)
+  bool thermalHigh = false;        // piano-power-thermal-high: opt-in 55 degC JEITA charging envelope (cfg.thermal_high)
+  bool bypassHv = false;           // piano-power-bypass-hv: opt-in 9 V power-path retention on SOC hold (cfg.bypass_hv)
 };
 
 // OS4 can report a compact list after MiPPS, not PD object order. Bind only
@@ -286,6 +288,8 @@ class ChargeLink {
     cfg.fv_hot = o.strictContract && o.fvHot ? 1 : 0;
     cfg.own_bus = o.ownBus ? 1 : 0;
     cfg.hv_pdo_step = o.strictContract && o.hvCaps && o.hvPdoStep ? 1 : 0;
+    cfg.thermal_high = o.thermalHigh ? 1 : 0;
+    cfg.bypass_hv = o.bypassHv ? 1 : 0;
     healthRefused = o.health && piano_charge_config_limit(&cfg, 1, o.stopPct, o.resumePct) != 0;
     piano_charge_init(&st);
     // 0x2003 = 0 through the codec only for battery health's stop and the charging restart's

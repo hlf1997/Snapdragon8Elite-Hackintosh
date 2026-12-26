@@ -2523,6 +2523,53 @@ static void testT14NotifyCycle()
     for (unsigned i = 0; i < 6; ++i) b.cycle();
     CHECK(b.lowRequests == 0 && b.iclWrites == 0 && b.s.icl == 3000);
   }
+  {   // PPS 9 V steady-state keepalive in flight (PIANO_CHG_S_VOLT pending for identical PPS word) + UCSI notification:
+      // must hold ICL/FCC rather than dropping to 100/500 mA, while a real voltage change still breaks the hold.
+    NotifyBench b; daily(b.s);
+    b.s.cfg.hv = 2; b.s.type = 11; b.s.pps9 = 2500;
+    b.s.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2 | PIANO_CHG_IN_CHGR;
+    b.s.chgrDc = 400;
+    for (unsigned i = 0; i < 40 && !(b.s.st.hv == PIANO_CHG_HV_ON && b.s.st.hv_pps && b.s.icl == 2500); ++i) b.s.step(1000);
+    CHECK(b.s.st.hv == PIANO_CHG_HV_ON && b.s.st.hv_pps && b.s.icl == 2500 && b.s.fcc == 3500);
+    // Simulate a same-voltage PPS keepalive write in flight when a periodic UCSI notification arrives.
+    b.s.st.pending |= (1u << PIANO_CHG_S_VOLT);
+    b.s.st.pending_ms[PIANO_CHG_S_VOLT] = b.s.now;
+    b.step(200, true);
+    CHECK(b.s.notifyHeld() && b.s.plan.icl_ma == 2500 && b.s.plan.fcc_ma == 3500 && b.s.icl == 2500 && b.s.plan.writes == 0);
+    // A real voltage change (different target word) must NOT hold across notify_pending.
+    b.s.st.volt_want_value = piano_charge_pps_word(9000, 1600);
+    b.step(200, true);
+    CHECK(!b.s.notifyHeld() && b.s.plan.icl_ma <= 100);
+  }
+  {   // Opt-in thermal_high=1 (piano-power-thermal-high=1): raises battery derating to 55 C JEITA limit and 67 W normal CP curve.
+    StrictSim s; daily(s); s.cfg.hv = 2; s.type = 11; s.pps9 = 2500;
+    s.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2 | PIANO_CHG_IN_CHGR; s.chgrDc = 400;
+    s.cfg.thermal_high = 1;
+    s.run(40);
+    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500 && s.fcc == 3500);
+    s.temp(50); s.run(8);
+    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500 && s.fcc == 3500 && s.enable == 1);
+    s.temp(55); s.run(8);
+    CHECK(s.busMv == 5000 && s.enable == 0);   // 55 C JEITA hard stop still holds
+    PianoChargeCpState cpSt{};
+    PianoChargeCpInput cp = cpIn(3800, 30, 52, 50);
+    cp.thermal_high = 1;
+    CHECK(piano_charge_cp_ibat_ma(&cp, &cpSt) == 12000);
+    cp.t_warm_c = 53; CHECK(piano_charge_cp_ibat_ma(&cp, &cpSt) == 0);
+    cp.running = 1; cp.t_warm_c = 54; CHECK(piano_charge_cp_ibat_ma(&cp, &cpSt) == 12000);
+    cp.t_warm_c = 55; CHECK(piano_charge_cp_ibat_ma(&cp, &cpSt) == 0);
+  }
+  {   // Opt-in bypass_hv=1 (piano-power-bypass-hv=1): 80% health hold keeps 9 V PD/PPS active while charging stays off.
+    StrictSim s; daily(s); s.cfg.hv = 2; s.type = 11; s.pps9 = 2500;
+    s.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2 | PIANO_CHG_IN_CHGR; s.chgrDc = 400;
+    s.cfg.limit = 1; s.cfg.stop_pct = 80; s.cfg.resume_pct = 75; s.cfg.bypass_hv = 1;
+    s.run(40);
+    CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500);
+    s.soc = 80; s.run(20);
+    CHECK(s.busMv == 9000 && s.st.hold && s.enable == 0 && s.icl == 2500);
+    s.soc = 75; s.run(20);
+    CHECK(!s.st.hold && s.enable == 1 && s.busMv == 9000 && s.icl == 2500);
+  }
 }
 
 // piano-power-own-bus (usb-host.md section 6.4, Q17): our own boost's 5 V (a USB device on the port: no Rp, the bus at 5 V, a type

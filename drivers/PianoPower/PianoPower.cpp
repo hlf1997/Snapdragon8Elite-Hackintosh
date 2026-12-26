@@ -123,6 +123,7 @@ struct Args {
   uint32_t wdog, chgen, chgfix, chgwatch;
   uint32_t hvOrder, hvCaps, qc, fvHot;   // charge/pd1 (charging-policy.md §21), each 0 by default
   uint32_t hvPdoIcl;                     // piano-power-hv-pdo-icl: guarded Fixed-9V Source-PDO stepping (default 1 when hvCaps=1)
+  uint32_t thermalHigh, bypassHv;        // opt-in: 55 degC JEITA envelope and 9 V bypass retention on SOC hold (0 by default)
   uint32_t cp;                           // piano-power-cp=1: the SC8541 driver probes and may be armed (ChargePump.h)
   uint32_t mipps;                        // piano-power-mipps (ChargeMipps.h), 0 by default
   uint32_t mcaScan;                      // piano-power-mca-scan=1: Stage 1 read-only 0x21002 + 0x2100b..0x21028 scan (hv=0 locked)
@@ -217,6 +218,8 @@ void readArgs()
   gArgs.hvOrder = bootArg("piano-power-hv-order", 0) == 1;
   gArgs.hvCaps = bootArg("piano-power-hv-caps", 0) == 1;
   gArgs.hvPdoIcl = bootArg("piano-power-hv-pdo-icl", gArgs.hvCaps ? 1u : 0u) == 1;
+  gArgs.thermalHigh = bootArg("piano-power-thermal-high", 0) == 1;
+  gArgs.bypassHv = bootArg("piano-power-bypass-hv", 0) == 1;
   gArgs.qc = bootArg("piano-power-qc", 0) == 1;
   gArgs.fvHot = bootArg("piano-power-fv-hot", 0) == 1;
   gArgs.cp = bootArg("piano-power-cp", 0) == 1;     // the SC8541 pump: off by default; writes also need machdep.piano_power_cp_arm=1
@@ -1815,6 +1818,7 @@ void PianoPower::probeCp()
       gCpSess->plan.sleep_ready = 1;  // nothing held until the session's first step
       gCpSess->cfg.full_charge = 0;   // the FFC float never with the 80/75 health limit
       gCpSess->cfg.mipps = 0;         // set per step from piano-power-mipps and the keys (runCpSession)
+      gCpSess->cfg.thermal_high = gArgs.thermalHigh ? 1u : 0u;
       piano_mca_allow_cp(1, 0);       // the QC3 pulse follows the buck's QC session (runCpSession)
     } else {
       note("cp: no memory for the pump session: the pump stays off");
@@ -2706,6 +2710,8 @@ void PianoPower::startCharger()
     o.fvHot = gArgs.fvHot != 0;
     o.ownBus = gArgs.ownBus != 0;
     o.hvPdoStep = gArgs.hvPdoIcl != 0;
+    o.thermalHigh = gArgs.thermalHigh != 0;
+    o.bypassHv = gArgs.bypassHv != 0;
     fLink.configure(fMca, o);
     fLink.cfg.full_charge = !fLink.cfg.limit ? 1 : 0;
     piano_mca_allow_fv_full(&fMca, fLink.cfg.full_charge);
@@ -3069,7 +3075,12 @@ void PianoPower::serviceMca(uint64_t now)
       fLink.answered(fMca, now);
       cpAnswered();
       if (fMca.last_result == 0 && (fMca.last_property == PIANO_MCA_PPS || fMca.last_property == PIANO_MCA_PD_FIXED)) {
-        if (gArgs.ucsi) piano_contract_refresh(&fContract);
+        const bool steadyPpsKeepalive = fMca.last_property == PIANO_MCA_PPS &&
+            fContract.valid && !fContract.notify_pending && !fContract.connector_event &&
+            fContract.protocol == PIANO_CONTRACT_PPS &&
+            fContract.mv == ((fMca.last_value >> 16) * 20u) &&
+            fContract.ma == ((fMca.last_value & 0xffffu) * 50u);
+        if (gArgs.ucsi && !steadyPpsKeepalive) piano_contract_refresh(&fContract);
         if (fCycleDue > now + 250u) fCycleDue = now + 250u;
       }
     }
