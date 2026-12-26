@@ -1,48 +1,72 @@
-# Goodix GF3656ZS1 fingerprint support
+# Xiaomi Fingerprint for piano
 
-`PianoFingerprint` controls the reset and IRQ pins and transports GFPIA
-requests to QTEE. It is in the native kext list but does not start without
-`piano-fingerprint=1` (or `=2` for verbose diagnostics). No boot profile,
-login policy or userland staging is changed by building it.
+The root broker is the sole normal owner of `PianoFingerprintUserClient`.
+`piano-fp-cli` and Xiaomi Fingerprint.app use its launchd Unix socket. The
+broker checks peer credentials and binds the configured local UID to its
+Directory Services UUID. Enrollment requires that account at the console.
 
-The driver uses two 512 KiB low-address slots for command payloads. It first
-tries contiguous RAM for a large TA image. Only when `PianoCdsp` is disabled
-can a load temporarily use `PIANO_CDSP_FW_BASE` instead. With CDSP enabled,
-allocation failure is reported rather than overwriting PAS 18 firmware.
+The GFPIA engine uses the Phase 2A ABI directly. A reset invalidates the kext's
+controller reference, so the engine looks it up again before replaying the
+ten captured payloads. Generation changes invalidate in-flight capture.
+Sleep cancels the capture and sends screen-off when the broker can acquire
+the sensor. Wake replays initialization when a session was open. An idle
+session releases the kernel connection after 60 seconds.
 
-## Build on Debian
+The TA manages the encrypted biometric templates in `qtee-storage`.
+`metadata.v1` is a root-only, versioned structured file with owner UID,
+Goodix IDs, friendly names, and feature preferences. It contains no templates
+or hardware authentication tokens. A sensor template absent from that file
+has no account association and cannot pass broker authentication.
+`delete-all` deletes only the configured account's templates.
 
-From the repository root with `PIANO_K27_TREE` set:
+## Build and install
+
+From the macOS build host, run these commands.
 
 ```sh
-bash tooling/k27/build-native-piano-fingerprint.sh
-bash drivers/PianoFingerprint/tests/run-userland.sh
-bash tooling/fingerprint/build.sh
+bash v070-src/userland/piano-fingerprint/tests/run.sh
+bash v070-src/userland/piano-fingerprint/build.sh
 ```
 
-The first command includes the driver host tests. The second runs synthetic
-protocol, IPC policy and metadata tests, both normally and with ASan/UBSan.
-The last uses `MACOS_SDK`, `LLVM_BIN` and `LLD_BIN` to cross-build and verify
-4 KiB signatures under `out/fingerprint/`. Signing alone does not add these
-programs to a device trust cache.
+The build uses an arm64 macOS SDK and emits 4 KiB ad-hoc CodeDirectories.
+Add all paths in `v070-src/out/piano-fingerprint/trustcache-executables.txt`
+to the tablet's matching trust cache before staging the output directory.
+The list contains the app bundle's Mach-O path.
 
-## Runtime boundary
+On the tablet, supply a separate directory with these inputs from the same unit.
 
-The launchd templates describe a root broker (`piano-fpd`) and an optional
-Aqua lock-state agent. `piano-fp-cli` supports `status`, `init`, `probe-irq`,
-`enroll`, `verify`, `list`, `rename`, `delete`, `delete-all` and `cancel`.
-Enrollment requires the configured console owner. The broker associates
-sensor IDs with that account in `metadata.v1`; it does not store fingerprint
-images there. The optional PAM module requests a fresh sensor match and
-returns `PAM_IGNORE` on failure. It is not Apple Touch ID and does not
-independently validate the hardware token MAC through KeyMint.
+```text
+firmware/gfpia.mdt
+init/payload-{1000,1001,1005,1014,1113-asp-{0,1,2},1113-palm-{0,1,2}}.bin
+data/vendor_de/0/fpdata/{gf_calibration.so,gf_fdt_base.so,gf_module_info_0.so,gf_otp_info.so}
+persist/data/fingerprint_version
+```
 
-Runtime provisioning is separate. At startup `piano-fpd` verifies with `lstat`
-that `/private/var/piano`, `/private/var/piano/fingerprint` (`PIANO_FP_STORAGE_BASE`),
-and `/private/var/piano/fingerprint/bin` are real directories (not symlinks)
-owned by root (`uid 0`) with no group/other write bits (`!(mode & 0022)`). The
-storage directory needs an `owner` file (mode 0600, numeric UID and account UUID
-separated by whitespace), private `qtee-storage/`, and the owner's matching TA
-and initialization inputs referenced in `piano_gfpia.c`. No firmware, calibration
-data, enrollment state, account identifiers or PAM installation scripts are
-distributed here.
+Run `sudo ./install-tablet.sh LOCAL_USER ASSET_DIRECTORY` from the staged build
+output. It provisions the runtime tree, app, LaunchDaemon, and Aqua LaunchAgent.
+Existing QTEE seed files are retained. Install with `--enable-sudo-pam` to append
+the optional `sudo_local` entry. Enable the sudo toggle in the app after
+enrolling. Run `sudo ./uninstall-tablet.sh` to remove the PAM entry and runtime
+executables while retaining enrollment metadata and the QTEE store.
+
+Use the CLI from the enrolled owner's account for `enroll`, `verify`, `list`,
+`rename`, `delete`, `delete-all`, and `cancel`. Both the owner and root can run
+`daemon-ping`, `status`, `init`, and `probe-irq`. With the daemon running, use
+`probe-irq` while touching the sensor to check GPIO 85.
+
+## Authentication scope
+
+The sudo adapter requires a fresh match for the owner and a matching random
+operation challenge in the HAT returned directly by the trusted GFPIA TA.
+Phase 2A exposes GFPIA only, so this flow does not independently validate the
+HAT MAC through KeyMint. The adapter returns `PAM_IGNORE` for busy, slow,
+missing, disabled, or failed fingerprint authentication so the existing
+password module can run. Sudo end-to-end behavior and HAT interoperability
+require qualification on the tablet.
+
+The Aqua agent reports lock state and can refresh screen-on state. The UI
+persists a lock-screen preference and reports native fingerprint unlock as
+unavailable. The furnished sheng implementation requires a native
+CryptoTokenKit identity backed by a qualified KeyMint challenge/signing path
+for this feature. Phase 2A lacks that backend. Screen lock and password entry
+are handled by the native macOS login window.

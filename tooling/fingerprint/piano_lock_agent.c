@@ -1,19 +1,61 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Aqua session agent: enforces screen lock on sleep/wake (compensating for
+// offline AppleKeyStore), reports lock-screen state changes to piano-fpd,
+// and supervises the Lock-Screen Touch ID HUD child process without registering
+// an extra LaunchAgent in macOS Background Task Management.
 #include "piano_ipc.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dlfcn.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <syslog.h>
 #include <unistd.h>
 
+extern char **environ;
 typedef void (*SACLockScreenImmediateFn)(void);
+
+#define HUD_APP_BIN "/Library/PreferencePanes/XiaomiFingerprint.prefPane/Contents/Helpers/XiaomiFingerprintHUD.app/Contents/MacOS/Xiaomi Fingerprint"
 
 static io_connect_t g_root_port = IO_OBJECT_NULL;
 static SACLockScreenImmediateFn g_sac_lock = NULL;
 static int g_locked_before_sleep = 0;
 static int g_sent_locked = -1;
+static pid_t g_hud_pid = -1;
+
+static void stop_hud(void) {
+    if (g_hud_pid > 0) {
+        kill(g_hud_pid, SIGTERM);
+        int st = 0;
+        (void)waitpid(g_hud_pid, &st, WNOHANG);
+        g_hud_pid = -1;
+    }
+}
+
+static void on_term(int sig) {
+    (void)sig;
+    stop_hud();
+    _exit(0);
+}
+
+static void ensure_hud_running(void) {
+    if (g_hud_pid > 0) {
+        int st = 0;
+        pid_t r = waitpid(g_hud_pid, &st, WNOHANG);
+        if (r == 0) return;
+        g_hud_pid = -1;
+    }
+    if (access(HUD_APP_BIN, X_OK) != 0) return;
+    char *argv[] = { (char *)HUD_APP_BIN, (char *)"--lock-hud", NULL };
+    pid_t pid = -1;
+    if (posix_spawn(&pid, HUD_APP_BIN, NULL, NULL, argv, environ) == 0 && pid > 0) {
+        g_hud_pid = pid;
+    }
+}
+
 static void load_sac_lock(void) {
     static const char *paths[] = {
         "/System/Library/PrivateFrameworks/login.framework/Versions/A/login",
@@ -89,6 +131,8 @@ static void lock_screen_now(int wait_for_lock) {
 static void sample(CFRunLoopTimerRef timer, void *unused) {
     (void)timer;
     (void)unused;
+    static unsigned ticks = 0;
+    if ((ticks++ % 4) == 0) ensure_hud_running();
     int on_console = 0, locked = 0;
     if (!session_state(&on_console, &locked)) return;
     if (!on_console) { g_sent_locked = -1; return; }
@@ -163,7 +207,10 @@ static void power_callback(void *refcon, io_service_t service, natural_t msg_typ
 int main(void) {
     if (getuid() < 500 || getuid() != geteuid()) return 1;
     openlog("piano-lock-agent", LOG_PID, LOG_AUTH);
+    signal(SIGTERM, on_term);
+    signal(SIGINT, on_term);
     load_sac_lock();
+    ensure_hud_running();
 
     IONotificationPortRef notify_port = NULL;
     io_object_t notifier = IO_OBJECT_NULL;
@@ -187,5 +234,6 @@ int main(void) {
     CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopCommonModes);
     CFRelease(timer);
     CFRunLoopRun();
+    stop_hud();
     return 0;
 }

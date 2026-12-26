@@ -31,7 +31,7 @@ private:
         uint64_t pa, bridge;
         uint32_t size, object, mapping, mapRefs, objectRefs;
         int8_t lowSlot;
-        bool bridged, retired, pinned, cachedTa;
+        bool bridged, retired, pinned, cachedTa, cachedInvoke, cachedGpfs, borrowedCdsp;
         bool inUse() const { return memory != nullptr || lowMap != nullptr; }
     };
     struct Listener {
@@ -46,6 +46,17 @@ private:
     uint64_t taImagePa_ = 0;
     uint32_t taImageSize_ = 0;
     bool taImageBusy_ = false;
+    IOBufferMemoryDescriptor *invokeMem_ = nullptr;
+    uint8_t *invokeVa_ = nullptr;
+    uint64_t invokePa_ = 0;
+    uint32_t invokeSize_ = 0;
+    bool invokeBusy_ = false;
+    IOBufferMemoryDescriptor *gpfsMem_ = nullptr;
+    uint8_t *gpfsVa_ = nullptr;
+    uint64_t gpfsPa_ = 0;
+    uint32_t gpfsSize_ = 0;
+    bool gpfsBusy_ = false;
+    bool cdspBusy_ = false;
     bool lowSlotUsed_[2] = {};
     Listener listeners_[3] = {
         {PianoFpListenerFs, wire::kFsId, wire::kFsCbo, wire::kFsBytes, nullptr, false},

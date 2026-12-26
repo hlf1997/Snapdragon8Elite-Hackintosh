@@ -2,15 +2,22 @@
 #include "piano_fp_client.h"
 #include "piano_fp_db.h"
 #include <IOKit/IOMessage.h>
+#if __has_include(<IOKit/hid/IOHIDUserDevice.h>)
+#include <IOKit/hid/IOHIDUserDevice.h>
+#else
+#include <IOKit/hidsystem/IOHIDUserDevice.h>
+#endif
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <launch.h>
+#include <mach/mach_time.h>
 #include <membership.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,8 +33,10 @@
 #define OWNER_PATH PIANO_FP_STORAGE_BASE "owner"
 #define PAM_PATH "/etc/pam.d/sudo_local"
 #define LOCK_PAM_PATH "/etc/pam.d/screensaver"
+#define LOCK_HUD_PATH "/var/run/piano-fp-lock.json"
 #define PAM_LINE "auth sufficient " PIANO_FP_STORAGE_BASE "bin/pam_piano_fp.so\n"
-enum { MAX_CLIENTS = 12, IDLE_MS = 60000, WAKE_RETRY_MS = 1000, WAKE_WINDOW_MS = 15000 };
+enum { MAX_CLIENTS = 12, IDLE_MS = 60000, WAKE_RETRY_MS = 1000, WAKE_WINDOW_MS = 15000,
+       CLIENT_WAIT_MS = 2500, LOCK_RECEIPT_MS = 4000 };
 
 static PianoFpClient client;
 static GfEngine engine;
@@ -35,20 +44,34 @@ static uid_t owner;
 static uuid_t owner_uuid;
 static pthread_mutex_t hardware = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t operation = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t receipt_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t lock_watch_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t lock_watch_cond = PTHREAD_COND_INITIALIZER;
 static atomic_bool sleeping;
 static atomic_bool screen_locked;
+static atomic_bool client_waiting;
 static atomic_uint power_epoch;
 static atomic_uint lock_epoch;
 static atomic_uint clients;
+static unsigned hardware_waiters; // Protected by operation.
 static io_connect_t power_port;
 static uint64_t last_used, recovery_until, retry_at;
 static unsigned seen_epoch, recovery_epoch, refreshed_lock_epoch;
 
 typedef struct {
+    bool valid;
+    uid_t uid;
+    unsigned power_epoch, lock_epoch;
+    uint64_t expires_ms;
+} LockReceipt;
+static LockReceipt receipt;
+
+typedef struct { unsigned power_epoch, lock_epoch; } LockWatch;
+
+typedef struct {
     int fd;
     uid_t peer, actor;
     unsigned epoch, lock_epoch;
-    bool is_lock;
     atomic_bool cancelled;
 } Task;
 static Task *active;
@@ -68,6 +91,11 @@ static bool storage_tree_safe(void) {
     return dir_safe("/private/var/piano") &&
            dir_safe("/private/var/piano/fingerprint") &&
            dir_safe("/private/var/piano/fingerprint/bin");
+}
+static void wake_lock_watch(void) {
+    pthread_mutex_lock(&lock_watch_mutex);
+    pthread_cond_broadcast(&lock_watch_cond);
+    pthread_mutex_unlock(&lock_watch_mutex);
 }
 static bool read_owner(void) {
     int fd = open(OWNER_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -126,21 +154,36 @@ static uint64_t new_challenge(void) {
     do { arc4random_buf(&challenge, sizeof(challenge)); } while (!challenge);
     return challenge;
 }
+static void invalidate_receipt(void) {
+    pthread_mutex_lock(&receipt_mutex);
+    receipt.valid = false;
+    pthread_mutex_unlock(&receipt_mutex);
+}
+static void publish_lock_hud(const char *phase);
+// Caller holds receipt_mutex.
+static bool receipt_current(void) {
+    return receipt.valid && receipt.uid == owner && !atomic_load(&sleeping) &&
+           atomic_load(&screen_locked) && receipt.power_epoch == atomic_load(&power_epoch) &&
+           receipt.lock_epoch == atomic_load(&lock_epoch) && now_ms() <= receipt.expires_ms;
+}
 static bool emit(Task *task, FpReply reply) {
     reply.version = FP_VERSION;
     return fp_write_packet(task->fd, &reply, sizeof(reply), 750);
 }
-static bool keep_going_base(Task *task) {
+static bool keep_going(void *opaque) {
+    Task *task = opaque;
     return !atomic_load(&sleeping) && task->epoch == atomic_load(&power_epoch) &&
            !atomic_load(&task->cancelled) && !fp_disconnected(task->fd);
 }
-static bool keep_going(void *opaque) {
-    Task *task = opaque;
-    return keep_going_base(task) && !atomic_load(&screen_locked);
-}
 static bool keep_going_lock(void *opaque) {
     Task *task = opaque;
-    return keep_going_base(task) && task->lock_epoch == atomic_load(&lock_epoch);
+    return keep_going(task) && task->lock_epoch == atomic_load(&lock_epoch);
+}
+static bool keep_watching_lock(void *opaque) {
+    const LockWatch *watch = opaque;
+    return !atomic_load(&sleeping) && watch->power_epoch == atomic_load(&power_epoch) &&
+           atomic_load(&screen_locked) && watch->lock_epoch == atomic_load(&lock_epoch) &&
+           !atomic_load(&client_waiting);
 }
 static void progress(void *opaque, GfEvent event) {
     Task *task = opaque;
@@ -220,6 +263,12 @@ static FpCode set_policy(const FpRequest *req, FpDb *db, FpReply *reply) {
     else updated.flags &= ~flag;
     if (!fp_db_write(DB_PATH, &updated)) return metadata_error(reply);
     *db = updated;
+    if (flag == FP_LOCK_REQUESTED && !req->value) {
+        invalidate_receipt();
+        publish_lock_hud("disabled");
+    } else if (flag == FP_LOCK_REQUESTED && req->value && lock_installed && db->count) {
+        publish_lock_hud(atomic_load(&screen_locked) ? "ready" : "idle");
+    }
     if (req->value && flag == FP_LOCK_REQUESTED && !lock_installed)
         strlcpy(reply->message, "Preference saved. Install the optional lock-screen PAM entries to activate it.", sizeof(reply->message));
     return FP_SUCCESS;
@@ -229,6 +278,7 @@ static FpCode enumerate(FpDb *db, FpReply *reply, size_t *count) {
     GfResult r = gf_list(&engine, ids, count);
     if (r != GF_OK) return report_gf(r, reply);
     if (fp_db_reconcile(db, ids, *count)) {
+        invalidate_receipt();
         if (!fp_db_write(DB_PATH, db)) return metadata_error(reply);
     }
     return FP_SUCCESS;
@@ -254,10 +304,20 @@ static FpCode verify(Task *task, FpDb *db, bool sudo_auth, FpReply *reply) {
     }
     return FP_SUCCESS;
 }
-static FpCode verify_lock(Task *task, FpDb *db, FpReply *reply) {
+static FpCode verify_lock(Task *task, const FpRequest *req, FpDb *db, FpReply *reply) {
     if (!(reply->flags & FP_LOCK_READY) || !(db->flags & FP_LOCK_REQUESTED) ||
         !db->count || !console_owner()) return FP_DENIED;
     if (!keep_going_lock(task)) return FP_CANCELLED;
+    pthread_mutex_lock(&receipt_mutex);
+    bool accepted = keep_going_lock(task) && receipt_current();
+    if (accepted) receipt.valid = false;
+    pthread_mutex_unlock(&receipt_mutex);
+    if (accepted) {
+        syslog(LOG_NOTICE, "piano-fpd: lock-screen PAM consumed hardware-verified receipt");
+        return FP_SUCCESS;
+    }
+    if (req->value == 1) return FP_DENIED;
+
     GfResult r = prepare_sensor(keep_going_lock, task);
     if (r != GF_OK) return report_gf(r, reply);
     GfFinger matched;
@@ -307,6 +367,7 @@ static FpCode remove_owned(Task *task, FpDb *db, const FpRequest *req, FpReply *
         if (!keep_going(task)) return FP_CANCELLED;
         GfResult r = gf_delete(&engine, id);
         if (r != GF_OK) return report_gf(r, reply);
+        invalidate_receipt();
         GfFinger remaining[GF_MAX_FINGERS];
         size_t count;
         r = gf_list(&engine, remaining, &count);
@@ -348,7 +409,7 @@ static FpCode perform(Task *task, const FpRequest *req, FpReply *reply) {
         reply->flags = db.flags | (reply->flags & (FP_PAM_INSTALLED | FP_LOCK_READY));
         return code;
     }
-    if (req->action == FP_LOCK_VERIFY) return verify_lock(task, &db, reply);
+    if (req->action == FP_LOCK_VERIFY) return verify_lock(task, req, &db, reply);
     if (req->action == FP_SUDO_VERIFY && (!(db.flags & FP_SUDO_ENABLED) || !db.count ||
                                           !pam_installed())) return FP_DENIED;
     GfResult r = make_ready(task);
@@ -393,6 +454,219 @@ static FpCode perform(Task *task, const FpRequest *req, FpReply *reply) {
         default: return FP_INVALID;
     }
 }
+static IOHIDUserDeviceRef g_hid_kbd = NULL;
+static dispatch_queue_t g_hid_queue = NULL;
+static bool g_hid_kbd_failed = false;
+
+static void ensure_hid_kbd(void) {
+    if (g_hid_kbd || g_hid_kbd_failed) return;
+    static const uint8_t desc[] = {
+        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01,
+        0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06,
+        0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0
+    };
+    CFDataRef reportDesc = CFDataCreate(kCFAllocatorDefault, desc, (CFIndex)sizeof(desc));
+    if (reportDesc) {
+        const void *keys[] = { CFSTR("ReportDescriptor"), CFSTR("Product"), CFSTR("VendorID"), CFSTR("ProductID"),
+                               CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
+        int32_t vid = 0x2717, pid = 0x8750, upage = 1, usage = 6;
+        CFNumberRef vidNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &vid);
+        CFNumberRef pidNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pid);
+        CFNumberRef upNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &upage);
+        CFNumberRef uNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &usage);
+        const void *vals[] = { reportDesc, CFSTR("Piano Fingerprint Trigger"), vidNum, pidNum, upNum, uNum };
+        CFDictionaryRef props = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 6,
+                                                   &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (props) {
+            g_hid_kbd = IOHIDUserDeviceCreateWithProperties(kCFAllocatorDefault, props, 0);
+            CFRelease(props);
+        }
+        if (vidNum) CFRelease(vidNum);
+        if (pidNum) CFRelease(pidNum);
+        if (upNum) CFRelease(upNum);
+        if (uNum) CFRelease(uNum);
+        CFRelease(reportDesc);
+    }
+    if (!g_hid_kbd) {
+        g_hid_kbd_failed = true;
+        syslog(LOG_WARNING, "piano-fpd: virtual HID trigger unavailable; press Return on lock screen after touch");
+        return;
+    }
+    g_hid_queue = dispatch_queue_create("org.unixnu.piano-fingerprint.hid", DISPATCH_QUEUE_SERIAL);
+    if (g_hid_queue) {
+        IOHIDUserDeviceSetDispatchQueue(g_hid_kbd, g_hid_queue);
+        IOHIDUserDeviceActivate(g_hid_kbd);
+    }
+    syslog(LOG_NOTICE, "piano-fpd: virtual HID trigger ready");
+    usleep(150000);
+}
+
+static void tap_return_key(void) {
+    ensure_hid_kbd();
+    if (!g_hid_kbd) return;
+    // Submit a single space + Return ONLY after TrustZone hardware fingerprint match,
+    // because macOS LWScreenLock ignores Return on an empty password field.
+    // pam_piano_fp.so treats a lone space strictly as a receipt-only check (value=1).
+    uint8_t sp_down[8] = {0, 0, 0x2c, 0, 0, 0, 0, 0};
+    uint8_t ret_down[8] = {0, 0, 0x28, 0, 0, 0, 0, 0};
+    uint8_t up[8] = {0};
+    IOReturn r0 = IOHIDUserDeviceHandleReportWithTimeStamp(g_hid_kbd, mach_absolute_time(), sp_down, sizeof(sp_down));
+    usleep(25000);
+    IOHIDUserDeviceHandleReportWithTimeStamp(g_hid_kbd, mach_absolute_time(), up, sizeof(up));
+    usleep(35000);
+    IOReturn r1 = IOHIDUserDeviceHandleReportWithTimeStamp(g_hid_kbd, mach_absolute_time(), ret_down, sizeof(ret_down));
+    usleep(25000);
+    IOReturn r2 = IOHIDUserDeviceHandleReportWithTimeStamp(g_hid_kbd, mach_absolute_time(), up, sizeof(up));
+    syslog(LOG_NOTICE, "piano-fpd: virtual unlock submit sent (r0=0x%x r1=0x%x r2=0x%x)", r0, r1, r2);
+}
+
+static bool acquire_hardware_for_client(void) {
+    pthread_mutex_lock(&operation);
+    ++hardware_waiters;
+    atomic_store(&client_waiting, true);
+    pthread_mutex_unlock(&operation);
+
+    uint64_t deadline = now_ms() + CLIENT_WAIT_MS;
+    bool locked = false;
+    for (;;) {
+        if (!pthread_mutex_trylock(&hardware)) { locked = true; break; }
+        if (now_ms() >= deadline) break;
+        usleep(10000);
+    }
+
+    pthread_mutex_lock(&operation);
+    if (hardware_waiters > 0) --hardware_waiters;
+    atomic_store(&client_waiting, hardware_waiters > 0);
+    pthread_mutex_unlock(&operation);
+    if (hardware_waiters == 0) wake_lock_watch();
+    return locked;
+}
+
+static atomic_uint hud_seq;
+
+static void publish_lock_hud(const char *phase) {
+    static const char *last_phase = NULL;
+    if (last_phase && !strcmp(last_phase, phase) &&
+        (!strcmp(phase, "idle") || !strcmp(phase, "ready"))) return;
+    last_phase = phase;
+    unsigned seq = atomic_fetch_add(&hud_seq, 1) + 1;
+    uint64_t ms = now_ms();
+    char buf[192];
+    int len = snprintf(buf, sizeof(buf),
+                       "{\"phase\":\"%s\",\"seq\":%u,\"owner\":%u,\"ms\":%llu}\n",
+                       phase, seq, (unsigned)owner, (unsigned long long)ms);
+    if (len <= 0 || (size_t)len >= sizeof(buf)) return;
+    const char *tmp = LOCK_HUD_PATH ".tmp";
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    ssize_t w = write(fd, buf, (size_t)len);
+    (void)fchmod(fd, 0644);
+    close(fd);
+    if (w == len) (void)rename(tmp, LOCK_HUD_PATH);
+    else (void)unlink(tmp);
+}
+
+static void lock_watch_progress(void *opaque, GfEvent event) {
+    (void)opaque;
+    if (event.kind == GF_EVENT_DOWN) publish_lock_hud("scanning");
+    else if (event.kind == GF_EVENT_RETRY) publish_lock_hud("retry");
+    else if (event.kind == GF_EVENT_NO_MATCH) publish_lock_hud("no_match");
+    else if (event.kind == GF_EVENT_MATCH) publish_lock_hud("matched");
+}
+
+static void *lock_watch_thread(void *unused) {
+    (void)unused;
+    bool was_watching = false;
+    for (;;) {
+        if (!atomic_load(&screen_locked) || atomic_load(&sleeping) ||
+            atomic_load(&client_waiting) || !lock_pam_installed()) {
+            if (was_watching && !atomic_load(&screen_locked)) {
+                publish_lock_hud("idle");
+                was_watching = false;
+            }
+            pthread_mutex_lock(&lock_watch_mutex);
+            if (!atomic_load(&screen_locked) || atomic_load(&sleeping) ||
+                atomic_load(&client_waiting) || !lock_pam_installed()) {
+                pthread_cond_wait(&lock_watch_cond, &lock_watch_mutex);
+            }
+            pthread_mutex_unlock(&lock_watch_mutex);
+            continue;
+        }
+        pthread_mutex_lock(&receipt_mutex);
+        bool has_receipt = receipt_current();
+        pthread_mutex_unlock(&receipt_mutex);
+        if (has_receipt) {
+            usleep(80000);
+            continue;
+        }
+        FpDb db;
+        if (!fp_db_read(DB_PATH, owner, &db) || !(db.flags & FP_LOCK_REQUESTED) || !db.count) {
+            publish_lock_hud("disabled");
+            was_watching = false;
+            usleep(300000);
+            continue;
+        }
+        if (!was_watching) {
+            was_watching = true;
+            publish_lock_hud("ready");
+        }
+        if (pthread_mutex_trylock(&hardware)) {
+            usleep(60000);
+            continue;
+        }
+        if (atomic_load(&client_waiting) || !atomic_load(&screen_locked) || atomic_load(&sleeping)) {
+            pthread_mutex_unlock(&hardware);
+            usleep(60000);
+            continue;
+        }
+        LockWatch watch = {atomic_load(&power_epoch), atomic_load(&lock_epoch)};
+        GfResult r = prepare_sensor(keep_watching_lock, &watch);
+        GfFinger matched = {0, 0};
+        if (r == GF_OK) {
+            publish_lock_hud("ready");
+            r = gf_verify(&engine, 30000, new_challenge(), keep_watching_lock,
+                          lock_watch_progress, &watch, &matched);
+        }
+        last_used = now_ms();
+        pthread_mutex_unlock(&hardware);
+
+        if (r == GF_OK && keep_watching_lock(&watch) && same_owner() && console_owner() &&
+            fp_db_find(&db, matched)) {
+            publish_lock_hud("matched");
+            pthread_mutex_lock(&receipt_mutex);
+            receipt = (LockReceipt){true, owner, watch.power_epoch, watch.lock_epoch, now_ms() + LOCK_RECEIPT_MS};
+            pthread_mutex_unlock(&receipt_mutex);
+            syslog(LOG_NOTICE, "piano-fpd: lock-screen fingerprint matched fid=%u; submitting unlock", matched.fid);
+            tap_return_key();
+            // If the display was asleep, macOS may swallow the first HID keystroke solely to wake the screen.
+            // Wait 450 ms and retry once if PAM has not yet consumed the hardware-verified receipt.
+            usleep(450000);
+            pthread_mutex_lock(&receipt_mutex);
+            bool still_pending = receipt_current();
+            pthread_mutex_unlock(&receipt_mutex);
+            if (still_pending && atomic_load(&screen_locked) && !atomic_load(&sleeping)) {
+                syslog(LOG_NOTICE, "piano-fpd: receipt still pending after wake; re-submitting unlock");
+                tap_return_key();
+            }
+            usleep(1050000);
+        } else if (r == GF_NO_MATCH) {
+            publish_lock_hud("no_match");
+            usleep(1400000);
+            if (atomic_load(&screen_locked) && !atomic_load(&sleeping)) publish_lock_hud("ready");
+        } else if (r == GF_TIMEOUT) {
+            usleep(150000);
+        } else if (r != GF_CANCELLED) {
+            syslog(LOG_WARNING, "piano-fpd: lock_watch sensor error=%u cmd=%u qtee=%d goodix=%u",
+                   r, engine.last_command, engine.last_qtee, engine.last_goodix);
+            usleep(500000);
+        } else {
+            usleep(150000);
+        }
+    }
+    return NULL;
+}
+
 static void *serve(void *descriptor) {
     int fd = (int)(intptr_t)descriptor;
     Task task = {.fd = fd, .epoch = atomic_load(&power_epoch), .lock_epoch = atomic_load(&lock_epoch)};
@@ -418,44 +692,31 @@ static void *serve(void *descriptor) {
             bool prev = atomic_exchange(&screen_locked, locked);
             if (prev != locked) {
                 atomic_fetch_add(&lock_epoch, 1);
+                if (!locked) {
+                    invalidate_receipt();
+                    publish_lock_hud("idle");
+                }
             }
-            if (locked) {
-                pthread_mutex_lock(&operation);
-                if (active && !active->is_lock) atomic_store(&active->cancelled, true);
-                pthread_mutex_unlock(&operation);
-            }
+            wake_lock_watch();
             if (!locked) {
                 unsigned cur_lock = atomic_load(&lock_epoch);
-                if (!pthread_mutex_trylock(&hardware)) {
-                    if (refreshed_lock_epoch != cur_lock && engine.ready && !atomic_load(&sleeping))
-                        (void)gf_screen(&engine, true);
+                if (refreshed_lock_epoch != cur_lock && !pthread_mutex_trylock(&hardware)) {
                     refreshed_lock_epoch = cur_lock;
+                    if (engine.ready && !atomic_load(&sleeping)) (void)gf_screen(&engine, true);
                     pthread_mutex_unlock(&hardware);
                 }
             }
         }
     } else if (reply.code == FP_SUCCESS) {
-        bool locked_hw = pthread_mutex_trylock(&hardware) == 0;
-        if (!locked_hw && req.action == FP_LOCK_VERIFY) {
-            pthread_mutex_lock(&operation);
-            if (active && !active->is_lock) atomic_store(&active->cancelled, true);
-            pthread_mutex_unlock(&operation);
-            for (int wait_i = 0; !locked_hw && wait_i < 25; ++wait_i) {
-                usleep(20000);
-                locked_hw = pthread_mutex_trylock(&hardware) == 0;
-            }
-        }
-        if (!locked_hw) reply.code = FP_BUSY;
+        if (!acquire_hardware_for_client()) reply.code = FP_BUSY;
         else {
             task.actor = (req.action == FP_SUDO_VERIFY || req.action == FP_LOCK_VERIFY) ? owner : task.peer;
-            task.is_lock = (req.action == FP_LOCK_VERIFY);
             pthread_mutex_lock(&operation);
             active = &task;
             pthread_mutex_unlock(&operation);
             reply.code = perform(&task, &req, &reply);
-            if (req.action == FP_SUDO_VERIFY && reply.code == FP_SUCCESS && !keep_going(&task))
-                reply.code = FP_CANCELLED;
-            else if (req.action == FP_LOCK_VERIFY && reply.code == FP_SUCCESS && !keep_going_lock(&task))
+            if ((req.action == FP_SUDO_VERIFY || req.action == FP_LOCK_VERIFY) &&
+                reply.code == FP_SUCCESS && !keep_going(&task))
                 reply.code = FP_CANCELLED;
             pthread_mutex_lock(&operation);
             active = NULL;
@@ -481,6 +742,7 @@ static void power_changed(void *ref, io_service_t service, natural_t type, void 
         case kIOMessageSystemWillSleep:
             atomic_store(&sleeping, true);
             atomic_fetch_add(&power_epoch, 1);
+            invalidate_receipt();
             if (!pthread_mutex_trylock(&hardware)) {
                 if (engine.ready) (void)gf_screen(&engine, false);
                 engine.ready = false;
@@ -491,6 +753,7 @@ static void power_changed(void *ref, io_service_t service, natural_t type, void 
         case kIOMessageSystemHasPoweredOn:
             atomic_fetch_add(&power_epoch, 1);
             atomic_store(&sleeping, false);
+            wake_lock_watch();
             break;
         default: break;
     }
@@ -549,6 +812,9 @@ int main(void) {
     }
     dispatch_queue_t power_queue = dispatch_queue_create("org.unixnu.piano-fingerprint.power", DISPATCH_QUEUE_SERIAL);
     IONotificationPortSetDispatchQueue(notify, power_queue);
+
+    pthread_t watcher;
+    if (!pthread_create(&watcher, NULL, lock_watch_thread, NULL)) pthread_detach(watcher);
 
     for (;;) {
         struct pollfd waiting = {listener, POLLIN, 0};

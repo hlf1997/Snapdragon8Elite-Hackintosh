@@ -38,7 +38,7 @@ static void permissions() {
     assert(fp_authorize(&req, root, owner) == FP_INVALID);
     req.fid = 0;
     req.value = 1;
-    assert(fp_authorize(&req, root, owner) == FP_INVALID);
+    assert(fp_authorize(&req, root, owner) == FP_SUCCESS);
     req.value = 2;
     assert(fp_authorize(&req, root, owner) == FP_INVALID);
     req.value = 0;
