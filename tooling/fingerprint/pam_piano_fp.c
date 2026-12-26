@@ -34,10 +34,15 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *handle, int flags, int argc, co
     if (geteuid() || pam_get_item(handle, PAM_SERVICE, &service) != PAM_SUCCESS || !service)
         return PAM_IGNORE;
     bool lock = !strcmp(service, "screensaver") || !strcmp(service, "screensaver_new");
+    uint32_t lock_value = 0;
     if (lock) {
         const void *tok = NULL;
         if (pam_get_item(handle, PAM_AUTHTOK, &tok) != PAM_SUCCESS) return PAM_IGNORE;
-        if (tok && ((const char *)tok)[0]) return PAM_IGNORE;
+        if (tok && ((const char *)tok)[0]) {
+            const char *s = (const char *)tok;
+            if (s[0] == ' ' && s[1] == '\0') lock_value = 1;
+            else return PAM_IGNORE;
+        }
     } else if (strcmp(service, "sudo") && strcmp(service, "sudo_local")) {
         return PAM_IGNORE;
     } else {
@@ -62,7 +67,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *handle, int flags, int argc, co
         account->pw_uid < 500 || account->pw_uid == (uid_t)-1 ||
         (caller && account->pw_uid != caller)) return PAM_IGNORE;
     FpRequest req = {.version = FP_VERSION, .action = lock ? FP_LOCK_VERIFY : FP_SUDO_VERIFY,
-                     .uid = account->pw_uid};
+                     .uid = account->pw_uid, .value = lock_value};
     FpReply reply;
     Prompt prompt = {handle, flags};
     return fp_exchange(&req, lock ? NULL : hint, &prompt, &reply) == FP_SUCCESS && !reply.fid && !reply.gid &&

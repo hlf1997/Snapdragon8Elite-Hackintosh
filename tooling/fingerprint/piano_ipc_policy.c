@@ -45,7 +45,7 @@ FpCode fp_authorize(const FpRequest *req, uid_t peer, uid_t owner) {
     bool pam_auth = action == FP_SUDO_CHECK || action == FP_SUDO_VERIFY || action == FP_LOCK_VERIFY;
     bool uses_id = action == FP_DELETE || action == FP_RENAME;
     bool uses_name = action == FP_ENROLL || action == FP_RENAME;
-    bool uses_value = action == FP_SUDO_SET || action == FP_LOCK_SET || action == FP_LOCK_EVENT;
+    bool uses_value = action == FP_SUDO_SET || action == FP_LOCK_SET || action == FP_LOCK_EVENT || action == FP_LOCK_VERIFY;
     if ((!pam_auth && req->uid) || uses_id != (req->fid != 0) || (!uses_name && req->name[0]) ||
         (action == FP_RENAME && !req->name[0]) || (!uses_value && req->value) || req->value > 1)
         return FP_INVALID;

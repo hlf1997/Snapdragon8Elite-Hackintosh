@@ -170,59 +170,71 @@ void Qtee::probe() {
 }
 
 bool Qtee::preallocateTaBuffer(uint32_t bytes) {
-    if (taImageMem_) return true;
-    const uint32_t size = wire::sharedBytes(bytes);
-    if (!size || size > PIANO_FP_IMAGE_MAX) return false;
-    auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous, size, 0xfffffffff000ULL);
-    if (!memory) {
-        IOLog("PianoFingerprint: early TA buffer alloc (%u bytes) failed\n", size);
-        return false;
-    }
-    if (memory->prepare() != kIOReturnSuccess) {
-        memory->release();
-        IOLog("PianoFingerprint: early TA buffer prepare (%u bytes) failed\n", size);
-        return false;
-    }
-    IOByteCount segmentBytes = 0;
-    const auto pa = memory->getPhysicalSegment(0, &segmentBytes, kIOMemoryMapperNone);
-    auto *va = static_cast<uint8_t *>(memory->getBytesNoCopy());
-    if (!pa || (pa & 0xfff) || segmentBytes < size || !va) {
-        memory->complete();
-        memory->release();
-        IOLog("PianoFingerprint: early TA buffer segment invalid (pa=%#llx seg=%llu)\n",
-              static_cast<unsigned long long>(pa), static_cast<unsigned long long>(segmentBytes));
-        return false;
-    }
-    memset(va, 0, size);
-    sync(va, size);
-    taImageMem_ = memory;
-    taImageVa_ = va;
-    taImagePa_ = pa;
-    taImageSize_ = size;
-    taImageBusy_ = false;
-    IOLog("PianoFingerprint: preallocated %u KiB TA buffer at pa=%#llx\n",
-          size / 1024u, static_cast<unsigned long long>(pa));
-    return true;
+    auto preallocOne = [&](const char *label, uint32_t reqBytes,
+                           IOBufferMemoryDescriptor *&memOut, uint8_t *&vaOut,
+                           uint64_t &paOut, uint32_t &sizeOut, bool &busyOut) -> bool {
+        if (memOut) return true;
+        const uint32_t size = wire::sharedBytes(reqBytes);
+        if (!size || size > PIANO_FP_IMAGE_MAX) return false;
+        auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous, size, 0xfffffffff000ULL);
+        if (!memory) {
+            IOLog("PianoFingerprint: early %s buffer alloc (%u bytes) failed\n", label, size);
+            return false;
+        }
+        if (memory->prepare() != kIOReturnSuccess) {
+            memory->release();
+            IOLog("PianoFingerprint: early %s buffer prepare (%u bytes) failed\n", label, size);
+            return false;
+        }
+        IOByteCount segmentBytes = 0;
+        const auto pa = memory->getPhysicalSegment(0, &segmentBytes, kIOMemoryMapperNone);
+        auto *va = static_cast<uint8_t *>(memory->getBytesNoCopy());
+        if (!pa || (pa & 0xfff) || segmentBytes < size || !va) {
+            memory->complete();
+            memory->release();
+            IOLog("PianoFingerprint: early %s buffer segment invalid (pa=%#llx seg=%llu)\n",
+                  label, static_cast<unsigned long long>(pa), static_cast<unsigned long long>(segmentBytes));
+            return false;
+        }
+        memset(va, 0, size);
+        sync(va, size);
+        memOut = memory;
+        vaOut = va;
+        paOut = pa;
+        sizeOut = size;
+        busyOut = false;
+        IOLog("PianoFingerprint: preallocated %u KiB %s buffer at pa=%#llx\n",
+              size / 1024u, label, static_cast<unsigned long long>(pa));
+        return true;
+    };
+    const bool okTa = preallocOne("TA", bytes, taImageMem_, taImageVa_, taImagePa_, taImageSize_, taImageBusy_);
+    (void)preallocOne("invoke", wire::kInvokeBytes, invokeMem_, invokeVa_, invokePa_, invokeSize_, invokeBusy_);
+    (void)preallocOne("GPFS", wire::kGpfsBytes, gpfsMem_, gpfsVa_, gpfsPa_, gpfsSize_, gpfsBusy_);
+    return okTa;
 }
 
 bool Qtee::allocate(Region &region, uint32_t bytes) {
     if (region.bridged && !region.pinned) return true;
     if (region.inUse() || !bytes || bytes > PIANO_FP_IMAGE_MAX) return false;
     const uint32_t size = wire::sharedBytes(bytes);
-    const bool largeTa = (size >= (1024u * 1024u));
-    if (largeTa && taImageMem_ && !taImageBusy_ && taImageSize_ >= size) {
-        memset(taImageVa_, 0, size);
-        sync(taImageVa_, size);
+    // Only actual TA images (> kInvokeBytes = 4 MiB) may use taImageMem_ or the CDSP carveout;
+    // otherwise in_ (4 MiB) steals taImageMem_ and permanently blocks gfpia.mdt with -ENOMEM (-12).
+    const bool largeTa = (size > wire::kInvokeBytes);
+    auto bridgeCached = [&](IOBufferMemoryDescriptor *mem, uint8_t *va, uint64_t pa,
+                            bool &busyFlag, bool isTa, bool isInvoke, bool isGpfs) -> bool {
+        memset(va, 0, size);
+        sync(va, size);
         SmcResult result;
         {
             ScmLock lock;
-            result = smc(wire::bridgeCreate(taImagePa_, size));
+            result = smc(wire::bridgeCreate(pa, size));
         }
         lastScm_ = int32_t(result.status);
         lastResult_ = result.status ? 0 : int32_t(result.type);
-        taImageBusy_ = true;
-        region = {taImageMem_, nullptr, taImageVa_, taImagePa_, result.result, size, 0, 0, 0, 0, -1, false, false, false, true};
+        busyFlag = true;
+        region = {mem, nullptr, va, pa, result.result, size, 0, 0, 0, 0, -1, false, false, false,
+                  isTa, isInvoke, isGpfs, false};
         if (!result.status && !result.type) {
             region.bridged = true;
             return true;
@@ -234,6 +246,15 @@ bool Qtee::allocate(Region &region, uint32_t bytes) {
             destroy(region);
         }
         return false;
+    };
+    if (largeTa && taImageMem_ && !taImageBusy_ && taImageSize_ >= size) {
+        return bridgeCached(taImageMem_, taImageVa_, taImagePa_, taImageBusy_, true, false, false);
+    }
+    if (!largeTa && size == wire::kInvokeBytes && invokeMem_ && !invokeBusy_ && invokeSize_ >= size) {
+        return bridgeCached(invokeMem_, invokeVa_, invokePa_, invokeBusy_, false, true, false);
+    }
+    if (!largeTa && size == wire::sharedBytes(wire::kGpfsBytes) && gpfsMem_ && !gpfsBusy_ && gpfsSize_ >= size) {
+        return bridgeCached(gpfsMem_, gpfsVa_, gpfsPa_, gpfsBusy_, false, false, true);
     }
     constexpr uint64_t masks[] = {0xfffffffff000ULL};
     for (const uint64_t mask : masks) {
@@ -271,7 +292,8 @@ bool Qtee::allocate(Region &region, uint32_t bytes) {
             taImageBusy_ = true;
             cached = true;
         }
-        region = {memory, nullptr, va, pa, result.result, size, 0, 0, 0, 0, -1, false, false, false, cached};
+        region = {memory, nullptr, va, pa, result.result, size, 0, 0, 0, 0, -1, false, false, false,
+                  cached, false, false, false};
         if (!result.status && !result.type) {
             region.bridged = true;
             return true;
@@ -287,7 +309,7 @@ bool Qtee::allocate(Region &region, uint32_t bytes) {
     // Fallback for large TA images (e.g. 11.7 MiB gfpia.mdt) when XNU contiguous RAM is fragmented:
     // use the 25 MiB <4 GiB EfiReserved CDSP carveout (PIANO_CDSP_FW_BASE) transiently during TA load,
     // only when PianoCdsp is inactive and the range does not overlap XNU-managed DRAM.
-    if (largeTa && size <= PIANO_CDSP_FW_BYTES && !taImageBusy_ &&
+    if (largeTa && size <= PIANO_CDSP_FW_BYTES && !cdspBusy_ &&
         canBorrowCdsp() && !overlapsXnuDram(PIANO_CDSP_FW_BASE, size)) {
         const uint64_t pa = PIANO_CDSP_FW_BASE;
         auto *devMem = IODeviceMemory::withRange(pa, size);
@@ -304,8 +326,9 @@ bool Qtee::allocate(Region &region, uint32_t bytes) {
             }
             lastScm_ = int32_t(result.status);
             lastResult_ = result.status ? 0 : int32_t(result.type);
-            taImageBusy_ = true;
-            region = {nullptr, map, va, pa, result.result, size, 0, 0, 0, 0, -1, false, false, false, true};
+            cdspBusy_ = true;
+            region = {nullptr, map, va, pa, result.result, size, 0, 0, 0, 0, -1, false, false, false,
+                      false, false, false, true};
             if (!result.status && !result.type) {
                 region.bridged = true;
                 return true;
@@ -374,7 +397,8 @@ bool Qtee::allocateLow32(Region &region, uint32_t bytes) {
         IOLog("PianoFingerprint: low32 slot=%d pa=%#llx size=%#x scm=%d res=%d bridge=%#llx\n",
               int(slot), static_cast<unsigned long long>(pa), size, lastScm_, lastResult_,
               static_cast<unsigned long long>(result.result));
-    region = {nullptr, map, va, pa, result.result, size, 0, 0, 0, 0, slot, false, false, false, false};
+    region = {nullptr, map, va, pa, result.result, size, 0, 0, 0, 0, slot, false, false, false,
+              false, false, false, false};
     if (!result.status && !result.type) {
         region.bridged = true;
         return true;
@@ -409,9 +433,13 @@ void Qtee::destroy(Region &region) {
     if (region.lowMap) {
         region.lowMap->release();
         if (region.lowSlot >= 0 && region.lowSlot < 2) lowSlotUsed_[region.lowSlot] = false;
-        if (region.cachedTa) taImageBusy_ = false;
+        if (region.borrowedCdsp) cdspBusy_ = false;
     } else if (region.cachedTa && region.memory == taImageMem_) {
         taImageBusy_ = false;
+    } else if (region.cachedInvoke && region.memory == invokeMem_) {
+        invokeBusy_ = false;
+    } else if (region.cachedGpfs && region.memory == gpfsMem_) {
+        gpfsBusy_ = false;
     } else if (region.memory) {
         region.memory->complete();
         region.memory->release();
@@ -807,6 +835,22 @@ void Qtee::releasePreallocatedTaBuffer() {
         taImageVa_ = nullptr;
         taImagePa_ = 0;
         taImageSize_ = 0;
+    }
+    if (!faulted_ && invokeMem_ && !invokeBusy_) {
+        invokeMem_->complete();
+        invokeMem_->release();
+        invokeMem_ = nullptr;
+        invokeVa_ = nullptr;
+        invokePa_ = 0;
+        invokeSize_ = 0;
+    }
+    if (!faulted_ && gpfsMem_ && !gpfsBusy_) {
+        gpfsMem_->complete();
+        gpfsMem_->release();
+        gpfsMem_ = nullptr;
+        gpfsVa_ = nullptr;
+        gpfsPa_ = 0;
+        gpfsSize_ = 0;
     }
 }
 
