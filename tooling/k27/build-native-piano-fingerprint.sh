@@ -20,7 +20,8 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoFingerprint \
     --obj "${K27_OBJ:-k27-native-obj}"
 
 if [ -z "${K27_KERNEL:-}" ]; then
-    for cand in "$PIANO_K27_TREE/out/k27/xnu/kernel.development.t8112" \
+    for cand in "$PIANO_K27_TREE/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho" \
+                "$PIANO_K27_TREE/out/k27/xnu/kernel.development.t8112" \
                 "$PIANO_K27_TREE/out/k27/kernel.macho" \
                 "$PIANO_K27_TREE/kernel.macho"; do
         if [ -f "$cand" ]; then

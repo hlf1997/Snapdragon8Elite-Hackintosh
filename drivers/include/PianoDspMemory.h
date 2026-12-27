@@ -14,9 +14,10 @@
 
 /* NPU-001 M1: Relocated out of cdsp@9d200000 (25 MiB, freed for CDSP PAS 18) into
  * DarwinBoot pil-tail (0x9ee00000..0xa3400000, 70 MiB, EfiReserved, < 4 GiB).
- *   0x9ee00000 +  8 MiB -> PianoSensors (FastRPC arena)
- *   0x9f600000 +  2 MiB -> PianoAudio   (128 KiB mapped DMA buffers)
- *   0x9f800000 + 60 MiB -> PianoCdsp    (Phase 1 <4 GiB RPC pool)
+ *   0x9ee00000 +  8 MiB -> PianoSensors     (FastRPC arena)
+ *   0x9f600000 +  1 MiB -> PianoAudio       (128 KiB mapped DMA buffers)
+ *   0x9f700000 +  1 MiB -> PianoFingerprint (<4 GiB QTEE SHM slice)
+ *   0x9f800000 + 60 MiB -> PianoCdsp        (Phase 1 <4 GiB RPC pool)
  */
 #define PIANO_CDSP_FW_BASE              0x9d200000ull  /* freed CDSP firmware carveout (25 MiB) */
 #define PIANO_CDSP_FW_BYTES             0x1900000ull

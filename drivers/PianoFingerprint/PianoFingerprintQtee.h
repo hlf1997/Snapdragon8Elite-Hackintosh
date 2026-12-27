@@ -2,6 +2,7 @@
 #pragma once
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include "PianoFingerprintMemory.h"
 #include "PianoFingerprintStorage.h"
 
 namespace pianofp {
@@ -72,9 +73,9 @@ private:
     int32_t lastScm_ = 0, lastResult_ = 0;
     bool available_ = false, faulted_ = false, controllerReady_ = false, verbose_ = false;
 
-    bool allocate(Region &, uint32_t size);
+    bool allocate(Region &, uint32_t size, Usage usage = Usage::Shared);
     bool allocateLow32(Region &, uint32_t size);
-    Region *makeObject(uint32_t size, bool requireLow32 = false);
+    Region *makeObject(uint32_t size, Usage usage = Usage::Shared);
     Region *findObject(uint32_t object, bool mapping);
     void releaseLocal(uint32_t object);
     void releaseRemote(uint32_t object);

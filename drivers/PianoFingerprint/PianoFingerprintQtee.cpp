@@ -214,13 +214,12 @@ bool Qtee::preallocateTaBuffer(uint32_t bytes) {
     return okTa;
 }
 
-bool Qtee::allocate(Region &region, uint32_t bytes) {
+bool Qtee::allocate(Region &region, uint32_t bytes, Usage usage) {
     if (region.bridged && !region.pinned) return true;
     if (region.inUse() || !bytes || bytes > PIANO_FP_IMAGE_MAX) return false;
     const uint32_t size = wire::sharedBytes(bytes);
-    // Only actual TA images (> kInvokeBytes = 4 MiB) may use taImageMem_ or the CDSP carveout;
-    // otherwise in_ (4 MiB) steals taImageMem_ and permanently blocks gfpia.mdt with -ENOMEM (-12).
-    const bool largeTa = (size > wire::kInvokeBytes);
+    // Explicit Usage::TaImage gate: persistent invoke/shared buffers never touch taImageMem_ or PIANO_CDSP_FW_BASE.
+    const bool largeTa = largeTaImage(usage, size);
     auto bridgeCached = [&](IOBufferMemoryDescriptor *mem, uint8_t *va, uint64_t pa,
                             bool &busyFlag, bool isTa, bool isInvoke, bool isGpfs) -> bool {
         memset(va, 0, size);
@@ -448,12 +447,12 @@ void Qtee::destroy(Region &region) {
     region.lowSlot = -1;
 }
 
-Qtee::Region *Qtee::makeObject(uint32_t size, bool requireLow32) {
+Qtee::Region *Qtee::makeObject(uint32_t size, Usage usage) {
     reap();
     if (!faulted_) {
         for (auto &region : regions_) {
             if (region.inUse()) continue;
-            const bool ok = requireLow32 ? allocateLow32(region, size) : allocate(region, size);
+            const bool ok = (usage == Usage::Payload) ? allocateLow32(region, size) : allocate(region, size, usage);
             if (!ok) return nullptr;
             uint32_t id;
             do { id = 0x81000000u | (++objectSerial_ & 0xffffffu); } while (findObject(id, false));
@@ -698,7 +697,7 @@ IOReturn Qtee::load(const PianoFpLoadRequest &req, PianoFpLoadResponse &out) {
         }
         bool ok = !faulted_ && run(wire::ta(loader_, buf, nullptr, object));
         if (!ok && !lastScm_ && !faulted_ && (lastResult_ == 0x17 || lastResult_ == 2) && req.imageBytes) {
-            auto *region = makeObject(req.imageBytes);
+            auto *region = makeObject(req.imageBytes, Usage::TaImage);
             if (region) {
                 if (region->lowMap) {
                     constexpr uint32_t kCopyChunk = 65536u;
@@ -769,7 +768,7 @@ IOReturn Qtee::send(const PianoFpSendRequestData &req, PianoFpSendResponse &out)
         ret = kIOReturnVMError;
     } else if (!wire::validGoodixPayload(req.command, bounce, req.payloadBytes)) {
         ret = kIOReturnBadArgument;
-    } else if (auto *region = makeObject(wire::goodixSpan(req.payloadBytes), true)) {
+    } else if (auto *region = makeObject(wire::goodixSpan(req.payloadBytes), Usage::Payload)) {
         copyToIo(region->va, bounce, req.payloadBytes);
         wire::GoodixCall call(sequence_++, req.localTimeMs, req.command, req.payloadBytes, region->object);
         sync(region->va, region->size);
