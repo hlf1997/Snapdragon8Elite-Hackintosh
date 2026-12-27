@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
-index 9e7469a..66d729f 100644
+index 9e7469a..2fecaba 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
-@@ -64,6 +64,18 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_reset_reason_prev,
+@@ -64,6 +64,20 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_reset_reason_prev,
      CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, 0, 0,
      sysctl_piano_reset_reason_prev, "A",
      "previous boot retained reset reason summary");
@@ -11,6 +11,8 @@ index 9e7469a..66d729f 100644
 +{
 +#pragma unused(arg1, arg2)
 +	if (req->newptr) return EPERM;
++	proc_t p = current_proc();
++	if (p == NULL || proc_suser(p) != 0) return EPERM;
 +	const char *tail = piano_prev_pstore_tail();
 +	return SYSCTL_OUT(req, tail, strlen(tail) + 1);
 +}
@@ -21,8 +23,28 @@ index 9e7469a..66d729f 100644
  #endif
  
  #define __STR(x)        #x
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index e47c02d..c6bddf8 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8246,6 +8246,7 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ 	cache_authorized = cache_authorized && native_union;
+ #endif
+ 	if (!cache_authorized) { error = EAUTH; goto done; }
++	vfs_setmntsystem(cache_mount);
+ 	native_owner_cache_stage = 5;
+ #if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+ 	if ((error = copyout(environment, environment_vector[0], strlen(environment) + 1)) != 0 ||
+@@ -8528,6 +8529,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (!error) native_staged_apps_prepare(p, scratch);   /* /private/var is still the OS volume's */
+ 	if (!error) native_owner_firmlinks_prepare();
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
++	if (!error) vfs_setmntsystem(data_mount);
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;
 diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
-index 433e88a..83d1897 100644
+index 433e88a..f72b378 100644
 --- a/bsd/kern/kern_shutdown.c
 +++ b/bsd/kern/kern_shutdown.c
 @@ -65,9 +65,13 @@
@@ -39,20 +61,37 @@ index 433e88a..83d1897 100644
  
  #include <sys/kdebug.h>
  
-@@ -182,6 +186,21 @@ extern int vm_swapfile_create_thread_running;
+@@ -182,6 +186,38 @@ extern int vm_swapfile_create_thread_running;
  extern int vm_swapfile_gc_thread_running;
  extern uint32_t cl_sparse_push_error;
  
 +#if defined(__arm64__) && defined(XNU_VM_GUEST)
++static thread_call_t piano_reboot_wdog = NULL;
++static uint32_t piano_reboot_wdog_disarmed = 0;
++
++void
++piano_reboot_watchdog_cancel(void)
++{
++	__atomic_store_n(&piano_reboot_wdog_disarmed, 1u, __ATOMIC_RELEASE);
++	thread_call_t wdog = __atomic_exchange_n(&piano_reboot_wdog, NULL, __ATOMIC_ACQ_REL);
++	if (wdog != NULL) {
++		(void)thread_call_cancel(wdog);
++	}
++}
++
 +static void
 +piano_reboot_watchdog_fired(thread_call_param_t p0, thread_call_param_t p1 __unused)
 +{
++	if (__atomic_load_n(&piano_reboot_wdog_disarmed, __ATOMIC_ACQUIRE) != 0u) {
++		return;
++	}
 +	int howto = (int)(intptr_t)p0;
-+	const char *stage = piano_reboot_get_stage();
++	char stage[96];
++	piano_reboot_copy_stage(stage, sizeof(stage));
 +	char msg[96];
-+	snprintf(msg, sizeof(msg), "wdog:%s", stage ? stage : "?");
-+	printf("piano-halt: reboot_kernel stalled in stage '%s' after 15 s; forcing PSCI %s\n",
-+	    stage ? stage : "?", (howto & RB_HALT) ? "SYSTEM_OFF" : "SYSTEM_RESET");
++	snprintf(msg, sizeof(msg), "wdog:%s", stage);
++	printf("piano-halt: reboot_kernel stalled in stage '%s' after 60 s; forcing PSCI %s\n",
++	    stage, (howto & RB_HALT) ? "SYSTEM_OFF" : "SYSTEM_RESET");
 +	piano_reset_reason_record(PRR_WATCHDOG, msg);
 +	piano_force_reboot_now((howto & RB_HALT) != 0);
 +}
@@ -61,18 +100,20 @@ index 433e88a..83d1897 100644
  int
  reboot_kernel(int howto, char *message)
  {
-@@ -199,6 +218,19 @@ reboot_kernel(int howto, char *message)
+@@ -199,6 +235,21 @@ reboot_kernel(int howto, char *message)
  		return EBUSY;
  	}
  
 +#if defined(__arm64__) && defined(XNU_VM_GUEST)
 +	piano_reboot_set_stage("swap-wait");
 +	if ((howto & RB_PANIC) == 0) {
++		__atomic_store_n(&piano_reboot_wdog_disarmed, 0u, __ATOMIC_RELEASE);
 +		thread_call_t wdog = thread_call_allocate(&piano_reboot_watchdog_fired,
 +		    (thread_call_param_t)(intptr_t)howto);
 +		if (wdog != NULL) {
++			__atomic_store_n(&piano_reboot_wdog, wdog, __ATOMIC_RELEASE);
 +			uint64_t deadline = 0;
-+			clock_interval_to_deadline(15, kSecondScale, &deadline);
++			clock_interval_to_deadline(60, kSecondScale, &deadline);
 +			thread_call_enter_delayed(wdog, deadline);
 +		}
 +	}
@@ -81,7 +122,7 @@ index 433e88a..83d1897 100644
  	lck_mtx_lock(&vm_swap_data_lock);
  
  	/* Turn OFF future swapfile reclaimation / compaction etc.*/
-@@ -220,11 +252,17 @@ reboot_kernel(int howto, char *message)
+@@ -220,11 +271,17 @@ reboot_kernel(int howto, char *message)
  	/*
  	 * Notify the power management root domain that the system will shut down.
  	 */
@@ -99,7 +140,7 @@ index 433e88a..83d1897 100644
  			sync((proc_t)NULL, (void *)NULL, (int *)NULL);
  		}
  	} else if ((howto & RB_NOSYNC) == 0) {
-@@ -238,6 +276,9 @@ reboot_kernel(int howto, char *message)
+@@ -238,6 +295,9 @@ reboot_kernel(int howto, char *message)
  
  		/* handle live procs (deallocate their root and current directories), suspend initproc */
  
@@ -109,7 +150,7 @@ index 433e88a..83d1897 100644
  		startTime = mach_absolute_time();
  		proc_shutdown(TRUE);
  		halt_log_enter("proc_shutdown", 0, mach_absolute_time() - startTime);
-@@ -254,9 +295,16 @@ reboot_kernel(int howto, char *message)
+@@ -254,9 +314,16 @@ reboot_kernel(int howto, char *message)
  		}
  #endif
  
@@ -126,7 +167,7 @@ index 433e88a..83d1897 100644
  		if (kdebug_enable) {
  			startTime = mach_absolute_time();
  			kdbg_dump_trace_to_file("/var/log/shutdown/shutdown.trace", true);
-@@ -282,13 +330,22 @@ reboot_kernel(int howto, char *message)
+@@ -282,13 +349,22 @@ reboot_kernel(int howto, char *message)
  			 * that dext cores wouldn't be written to system volume */
  			do_coredump = 0;
  #endif /* COREDUMP || CONFIG_UCOREDUMP */
@@ -149,7 +190,7 @@ index 433e88a..83d1897 100644
  		startTime = mach_absolute_time();
  		proc_shutdown(FALSE);
  		halt_log_enter("proc_shutdown", 0, mach_absolute_time() - startTime);
-@@ -297,6 +354,9 @@ reboot_kernel(int howto, char *message)
+@@ -297,6 +373,9 @@ reboot_kernel(int howto, char *message)
  		if (!(howto & RB_PANIC) || !kdp_has_polled_corefile())
  #endif /* DEVELOPMENT || DEBUG */
  		{
@@ -159,7 +200,7 @@ index 433e88a..83d1897 100644
  			startTime = mach_absolute_time();
  			vfs_unmountall(FALSE);
  			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
-@@ -305,6 +365,9 @@ reboot_kernel(int howto, char *message)
+@@ -305,6 +384,9 @@ reboot_kernel(int howto, char *message)
  
  
  		/* Wait for the buffer cache to clean remaining dirty buffers */
@@ -169,7 +210,7 @@ index 433e88a..83d1897 100644
  		startTime = mach_absolute_time();
  		for (iter = 0; iter < 100; iter++) {
  			nbusy = count_busy_buffers();
-@@ -327,6 +390,9 @@ reboot_kernel(int howto, char *message)
+@@ -327,6 +409,9 @@ reboot_kernel(int howto, char *message)
  	 * because that will lock out softints which the disk
  	 * drivers depend on to finish DMAs.
  	 */
@@ -179,7 +220,7 @@ index 433e88a..83d1897 100644
  	startTime = mach_absolute_time();
  	if_down_all();
  	halt_log_enter("if_down_all", 0, mach_absolute_time() - startTime);
-@@ -352,6 +418,9 @@ force_reboot:
+@@ -352,6 +437,9 @@ force_reboot:
  		hostboot_option = HOST_REBOOT_UPSDELAY;
  	}
  
@@ -213,6 +254,135 @@ index a7e643c..b7514fe 100644
  			dlil_proto_unplumb_all(ifp[i]);
  		}
  		ifnet_list_free_counted_by(ifp, count);
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index b07c783..9213405 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4310,6 +4310,10 @@ unmount_callback(mount_t mp, void *arg)
+ 		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
+ 	} else {
+ 		printf("unmount(%d) %s\n", uip->u_only_non_system, mntname);
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++		extern void piano_reboot_set_stage2(const char *prefix, const char *detail);
++		piano_reboot_set_stage2(uip->u_only_non_system ? "umnt1:" : "umnt0:", mntname);
++#endif
+ 
+ 		mount_ref(mp, 0);
+ 		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
+@@ -4357,14 +4361,22 @@ retry:
+ 		goto out;
+ 	}
+ 	if (ui.u_busy > 0) {            // Busy mounts - wait & retry
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++		extern void piano_reboot_set_stage(const char *stage);
++		piano_reboot_set_stage(only_non_system ? "umnt1:busy" : "umnt0:busy");
++#endif
+ 		tsleep(&nummounts, PVFS, "busy mount", sec * hz);
+ 		sec *= 2;
+-		if (sec <= 32) {
++		if (sec <= 8) {
+ 			goto retry;
+ 		}
+ 		printf("Unmounting timed out\n");
+ 	} else if (ui.u_count < mounts) {
+ 		// If the vfs_iterate missed mounts in progress - wait a bit
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++		extern void piano_reboot_set_stage(const char *stage);
++		piano_reboot_set_stage(only_non_system ? "umnt1:missed" : "umnt0:missed");
++#endif
+ 		tsleep(&nummounts, PVFS, "missed mount", 2 * hz);
+ 	}
+ 
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 752a9f6..f76d440 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -6047,6 +6047,10 @@ struct HaltRestartApplierContext {
+ 
+ /* k27 0068: piano-halt-trace=1 (osfmk/arm64/machine_routines.c): markers on the halt/restart path, to the console */
+ extern "C" uint32_t piano_halt_trace;
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++extern "C" void piano_reboot_set_stage(const char *stage);
++extern "C" void piano_reboot_set_stage2(const char *prefix, const char *detail);
++#endif
+ static inline uint64_t
+ piano_halt_ms(void)
+ {
+@@ -6170,6 +6174,9 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ 	}
+ 
+ 	if (nvramSync) {
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++		piano_reboot_set_stage("pm:nvram");
++#endif
+ 		if (piano_halt_trace) {
+ 			printf("piano-halt: %s: NVRAM sync ->\n", gHaltRestartCtx.LogString);
+ 		}
+@@ -6180,6 +6187,9 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ 	}
+ 
+ 	gHaltRestartCtx.phase = kNotifyPriorityClients;
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++	piano_reboot_set_stage(kPEPagingOff == pe_type ? "pm:pagingoff-prio" : "pm:priority");
++#endif
+ 	if (piano_halt_trace) {
+ 		printf("piano-halt: phase '%s' at t=%llu ms\n", shutdownPhase2String(gHaltRestartCtx.phase), piano_halt_ms());
+ 	}
+@@ -6197,6 +6207,9 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ 
+ 	if (kPEPagingOff != pe_type) {
+ 		gHaltRestartCtx.phase = kNotifyPowerPlaneDrivers;
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++		piano_reboot_set_stage("pm:drivers");
++#endif
+ 		if (piano_halt_trace) {
+ 			printf("piano-halt: phase '%s' at t=%llu ms\n", shutdownPhase2String(gHaltRestartCtx.phase), piano_halt_ms());
+ 		}
+@@ -6208,6 +6221,9 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ 	}
+ 
+ 	gHaltRestartCtx.phase = kNotifyHaltRestartAction;
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++	piano_reboot_set_stage(kPEPagingOff == pe_type ? "pm:pagingoff-act" : "pm:actions");
++#endif
+ 	if (piano_halt_trace) {
+ 		printf("piano-halt: phase '%s' at t=%llu ms\n", shutdownPhase2String(gHaltRestartCtx.phase), piano_halt_ms());
+ 	}
+@@ -6223,6 +6239,9 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ 	if ((kPEPagingOff != pe_type) && gPMHaltLock) {
+ 		gHaltRestartCtx.phase = kQuiescePM;
+ 		AbsoluteTime quiesceTime = mach_absolute_time();
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++		piano_reboot_set_stage("pm:quiesce");
++#endif
+ 		if (piano_halt_trace) {
+ 			printf("piano-halt: phase '%s' at t=%llu ms\n", shutdownPhase2String(gHaltRestartCtx.phase), piano_halt_ms());
+ 		}
+@@ -6247,6 +6266,11 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
+ 		halt_log_enter("Quiesce", NULL, elapsedTime);
+ 	}
+ 	gHaltRestartCtx.phase = kNotifyDone;
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++	if (kPEPagingOff != pe_type) {
++		piano_reboot_set_stage("pm:done");
++	}
++#endif
+ 
+ 	deltaTime = computeDeltaTimeMS(&startTime, &elapsedTime);
+ 	LOG("%s all drivers took %u ms\n", gHaltRestartCtx.LogString, deltaTime);
+@@ -10848,6 +10872,12 @@ PMHaltWorker::work( PMHaltWorker * me )
+ 			me->timeout   = false;
+ 			IOLockUnlock(me->lock);
+ 
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++			piano_reboot_set_stage2("pm:drv:", service->getName());
++			if (piano_halt_trace) {
++				printf("piano-halt: driver %s::systemWillShutdown ->\n", service->getName());
++			}
++#endif
+ 			service->systemWillShutdown( gPMHaltMessageType);
+ 
+ 			// Wait for driver acknowledgement
 diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
 index c12550c..b38cbb4 100644
 --- a/iokit/Kernel/IOPlatformExpert.cpp
@@ -238,7 +408,7 @@ index c12550c..b38cbb4 100644
  		// Implementors of this function will check the type and take action accordingly
  		if (piano_halt_trace && (type == kPEHaltCPU || type == kPERestartCPU || type == kPEUPSDelayHaltCPU)) {
 diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
-index 9d9d208..7bb0ac5 100644
+index 9d9d208..846da09 100644
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
 @@ -4604,7 +4604,7 @@ IOServicePH::matchingEnd(IOService * service)
@@ -246,18 +416,19 @@ index 9d9d208..7bb0ac5 100644
  }
  
 -TUNABLE(uint32_t, dk_shutdown_timeout_ms, "dk_shutdown_timeout_ms", 30000);
-+TUNABLE(uint32_t, dk_shutdown_timeout_ms, "dk_shutdown_timeout_ms", 4000);
++TUNABLE(uint32_t, dk_shutdown_timeout_ms, "dk_shutdown_timeout_ms", 6000);
  TUNABLE(bool, dk_panic_on_shutdown_hang, "dk_panic_on_shutdown_hang", false);
  #if DEVELOPMENT || DEBUG
  #define DK_SETPOWERSTATE_HANG true
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 3c29881..a0493a9 100644
+index 3c29881..d2bb49f 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1428,15 +1428,46 @@ piano_pe_halt_restart(unsigned int type)
+@@ -1428,15 +1428,59 @@ piano_pe_halt_restart(unsigned int type)
  		return -1;
  	}
  	const char *name = fn == PIANO_PSCI_SYSTEM_RESET ? "SYSTEM_RESET" : "SYSTEM_OFF";
++	piano_reboot_watchdog_cancel();
 +	piano_reboot_set_stage(fn == PIANO_PSCI_SYSTEM_RESET ? "pe:psci_reset" : "pe:psci_off");
  	piano_restart_begin("PE_halt_restart", 0);
  	printf("piano-psci-halt: PE_halt_restart(%u) at %llu ms: PSCI %s (0x%x) through %s, the restart reason as it is\n", type,
@@ -278,8 +449,11 @@ index 3c29881..a0493a9 100644
 +{
 +	const uint32_t fn = halt ? PIANO_PSCI_SYSTEM_OFF : PIANO_PSCI_SYSTEM_RESET;
 +	const char *name = halt ? "SYSTEM_OFF" : "SYSTEM_RESET";
++	char stage[96];
++	piano_reboot_copy_stage(stage, sizeof(stage));
++	piano_restart_begin("reboot_watchdog", 0);
 +	printf("piano-halt: force %s (0x%x) through %s (stage='%s')\n", name, fn,
-+	    ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc", piano_reboot_get_stage());
++	    ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc", stage);
 +	__builtin_arm_dsb(0xf);
 +	if (!halt && ml_psci_conduit == ML_PSCI_CONDUIT_SMC) {
 +		piano_guard_silent = true;
@@ -289,7 +463,16 @@ index 3c29881..a0493a9 100644
 +	const int32_t ret = piano_psci_call(fn);
 +	printf("piano-halt: force %s returned %d\n", name, ret);
 +	__builtin_arm_dsb(0xf);
-+	if (!halt && ml_psci_conduit == ML_PSCI_CONDUIT_SMC) {
++	if (halt) {
++		/* PSCI SYSTEM_OFF returned an error: fall back to SYSTEM_RESET + WDT instead of hanging in wfe forever. */
++		printf("piano-halt: SYSTEM_OFF failed (%d); falling back to SYSTEM_RESET\n", ret);
++		if (ml_psci_conduit == ML_PSCI_CONDUIT_SMC) {
++			piano_guard_silent = true;
++			(void)piano_smc(GH_WDT_SET_TIME, 500, 1000);
++			(void)piano_smc(GH_WDT_CONTROL, 3, 0);
++		}
++		(void)piano_psci_call(PIANO_PSCI_SYSTEM_RESET);
++	} else if (ml_psci_conduit == ML_PSCI_CONDUIT_SMC) {
 +		(void)piano_smc(GH_WDT_SET_TIME, 500, 1000);
 +		(void)piano_smc(GH_WDT_CONTROL, 3, 0);
 +	}
@@ -302,10 +485,10 @@ index 3c29881..a0493a9 100644
  piano_psci_halt_init(void)
  {
 diff --git a/osfmk/console/piano_reset_reason.h b/osfmk/console/piano_reset_reason.h
-index 4cc863d..152d7d8 100644
+index 4cc863d..2d82f86 100644
 --- a/osfmk/console/piano_reset_reason.h
 +++ b/osfmk/console/piano_reset_reason.h
-@@ -200,11 +200,22 @@ static inline void prr_publish_claimed(struct prr_context *ctx, enum prr_reason
+@@ -200,11 +200,23 @@ static inline void prr_publish_claimed(struct prr_context *ctx, enum prr_reason
  }
  
  #ifdef KERNEL_PRIVATE
@@ -321,7 +504,8 @@ index 4cc863d..152d7d8 100644
 +const char *piano_prev_pstore_tail(void);
 +void piano_reboot_set_stage(const char *stage);
 +void piano_reboot_set_stage2(const char *prefix, const char *detail);
-+const char *piano_reboot_get_stage(void);
++void piano_reboot_copy_stage(char *dst, size_t cap);
++void piano_reboot_watchdog_cancel(void);
 +void piano_force_reboot_now(int halt);
 +#ifdef __cplusplus
 +}
@@ -329,10 +513,10 @@ index 4cc863d..152d7d8 100644
  #endif
  #endif
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
-index d56357e..76ef321 100644
+index d56357e..9b26699 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -734,6 +734,130 @@ piano_reset_reason_prev(void)
+@@ -734,6 +734,159 @@ piano_reset_reason_prev(void)
  {
  	return __atomic_load_n(&piano_reason_prev_ready, __ATOMIC_ACQUIRE) ? piano_reason_prev : "unavailable";
  }
@@ -422,6 +606,24 @@ index d56357e..76ef321 100644
 +}
 +
 +static char piano_reboot_stage_buf[96] = "init";
++static uint32_t piano_reboot_stage_lock;
++
++static inline boolean_t
++piano_reboot_stage_acquire(void)
++{
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	while (__atomic_exchange_n(&piano_reboot_stage_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
++		__builtin_arm_yield();
++	}
++	return intr;
++}
++
++static inline void
++piano_reboot_stage_release(boolean_t intr)
++{
++	__atomic_store_n(&piano_reboot_stage_lock, 0u, __ATOMIC_RELEASE);
++	ml_set_interrupts_enabled(intr);
++}
 +
 +void
 +piano_reboot_set_stage(const char *stage)
@@ -429,17 +631,19 @@ index d56357e..76ef321 100644
 +	if (!stage) {
 +		return;
 +	}
++	boolean_t intr = piano_reboot_stage_acquire();
 +	size_t i = 0;
 +	for (; i + 1 < sizeof(piano_reboot_stage_buf) && stage[i]; i++) {
 +		piano_reboot_stage_buf[i] = stage[i];
 +	}
 +	piano_reboot_stage_buf[i] = '\0';
-+	__builtin_arm_dmb(0xf);
++	piano_reboot_stage_release(intr);
 +}
 +
 +void
 +piano_reboot_set_stage2(const char *prefix, const char *detail)
 +{
++	boolean_t intr = piano_reboot_stage_acquire();
 +	size_t i = 0;
 +	if (prefix) {
 +		for (size_t j = 0; i + 1 < sizeof(piano_reboot_stage_buf) && prefix[j]; j++) {
@@ -452,18 +656,27 @@ index d56357e..76ef321 100644
 +		}
 +	}
 +	piano_reboot_stage_buf[i] = '\0';
-+	__builtin_arm_dmb(0xf);
++	piano_reboot_stage_release(intr);
 +}
 +
-+const char *
-+piano_reboot_get_stage(void)
++void
++piano_reboot_copy_stage(char *dst, size_t cap)
 +{
-+	return piano_reboot_stage_buf;
++	if (!dst || cap == 0) {
++		return;
++	}
++	boolean_t intr = piano_reboot_stage_acquire();
++	size_t i = 0;
++	for (; i + 1 < cap && i + 1 < sizeof(piano_reboot_stage_buf) && piano_reboot_stage_buf[i]; i++) {
++		dst[i] = piano_reboot_stage_buf[i];
++	}
++	dst[i] = '\0';
++	piano_reboot_stage_release(intr);
 +}
  #endif
  
  void console_pstore_init(void);
-@@ -762,6 +886,9 @@ console_pstore_init(void)
+@@ -762,6 +915,9 @@ console_pstore_init(void)
  		return;
  	}
  	console_pstore_cap = ((uint32_t)bytes - PSTORE_HDR_BYTES) / PSTORE_COPIES;  /* data = PSTORE_COPIES copies of the ring after the header */
@@ -473,118 +686,3 @@ index d56357e..76ef321 100644
  	console_pstore_data = (volatile uint8_t *)(va + PSTORE_HDR_BYTES);
  	console_pstore_total = 0;
  	for (uint32_t w = 1; w < PSTORE_HDR_BYTES / 4; w++) {
-diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index e47c02d..6aee460 100644
---- a/bsd/kern/kern_exec.c
-+++ b/bsd/kern/kern_exec.c
-@@ -8525,6 +8525,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
- 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
- 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
- 	if (!error) native_owner_data_stage = 4;
-+	if (!error) vfs_setmntsystem(data_mount);
- 	if (!error) native_staged_apps_prepare(p, scratch);   /* /private/var is still the OS volume's */
- 	if (!error) native_owner_firmlinks_prepare();
- 	if (!error) native_gpu_addon_prepare(p, scratch);
-diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
-index b07c783..4dcb165 100644
---- a/bsd/vfs/vfs_subr.c
-+++ b/bsd/vfs/vfs_subr.c
-@@ -4359,7 +4359,7 @@ retry:
- 	if (ui.u_busy > 0) {            // Busy mounts - wait & retry
- 		tsleep(&nummounts, PVFS, "busy mount", sec * hz);
- 		sec *= 2;
--		if (sec <= 32) {
-+		if (sec <= 4) {
- 			goto retry;
- 		}
- 		printf("Unmounting timed out\n");
-diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
-index 885b969..d64dbe7 100644
---- a/iokit/Kernel/IOPMrootDomain.cpp
-+++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -6047,6 +6041,10 @@ struct HaltRestartApplierContext {
- 
- /* k27 0068: piano-halt-trace=1 (osfmk/arm64/machine_routines.c): markers on the halt/restart path, to the console */
- extern "C" uint32_t piano_halt_trace;
-+#if defined(__arm64__) && defined(XNU_VM_GUEST)
-+extern "C" void piano_reboot_set_stage(const char *stage);
-+extern "C" void piano_reboot_set_stage2(const char *prefix, const char *detail);
-+#endif
- static inline uint64_t
- piano_halt_ms(void)
- {
-@@ -6170,6 +6168,9 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
- 	}
- 
- 	if (nvramSync) {
-+#if defined(__arm64__) && defined(XNU_VM_GUEST)
-+		piano_reboot_set_stage("pm:nvram");
-+#endif
- 		if (piano_halt_trace) {
- 			printf("piano-halt: %s: NVRAM sync ->\n", gHaltRestartCtx.LogString);
- 		}
-@@ -6180,6 +6181,9 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
- 	}
- 
- 	gHaltRestartCtx.phase = kNotifyPriorityClients;
-+#if defined(__arm64__) && defined(XNU_VM_GUEST)
-+	piano_reboot_set_stage(kPEPagingOff == pe_type ? "pm:pagingoff-prio" : "pm:priority");
-+#endif
- 	if (piano_halt_trace) {
- 		printf("piano-halt: phase '%s' at t=%llu ms\n", shutdownPhase2String(gHaltRestartCtx.phase), piano_halt_ms());
- 	}
-@@ -6197,6 +6201,9 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
- 
- 	if (kPEPagingOff != pe_type) {
- 		gHaltRestartCtx.phase = kNotifyPowerPlaneDrivers;
-+#if defined(__arm64__) && defined(XNU_VM_GUEST)
-+		piano_reboot_set_stage("pm:drivers");
-+#endif
- 		if (piano_halt_trace) {
- 			printf("piano-halt: phase '%s' at t=%llu ms\n", shutdownPhase2String(gHaltRestartCtx.phase), piano_halt_ms());
- 		}
-@@ -6208,6 +6215,9 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
- 	}
- 
- 	gHaltRestartCtx.phase = kNotifyHaltRestartAction;
-+#if defined(__arm64__) && defined(XNU_VM_GUEST)
-+	piano_reboot_set_stage(kPEPagingOff == pe_type ? "pm:pagingoff-act" : "pm:actions");
-+#endif
- 	if (piano_halt_trace) {
- 		printf("piano-halt: phase '%s' at t=%llu ms\n", shutdownPhase2String(gHaltRestartCtx.phase), piano_halt_ms());
- 	}
-@@ -6223,6 +6233,9 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
- 	if ((kPEPagingOff != pe_type) && gPMHaltLock) {
- 		gHaltRestartCtx.phase = kQuiescePM;
- 		AbsoluteTime quiesceTime = mach_absolute_time();
-+#if defined(__arm64__) && defined(XNU_VM_GUEST)
-+		piano_reboot_set_stage("pm:quiesce");
-+#endif
- 		if (piano_halt_trace) {
- 			printf("piano-halt: phase '%s' at t=%llu ms\n", shutdownPhase2String(gHaltRestartCtx.phase), piano_halt_ms());
- 		}
-@@ -6247,6 +6260,11 @@ IOPMrootDomain::handlePlatformHaltRestart( UInt32 pe_type )
- 		halt_log_enter("Quiesce", NULL, elapsedTime);
- 	}
- 	gHaltRestartCtx.phase = kNotifyDone;
-+#if defined(__arm64__) && defined(XNU_VM_GUEST)
-+	if (kPEPagingOff != pe_type) {
-+		piano_reboot_set_stage("pm:done");
-+	}
-+#endif
- 
- 	deltaTime = computeDeltaTimeMS(&startTime, &elapsedTime);
- 	LOG("%s all drivers took %u ms\n", gHaltRestartCtx.LogString, deltaTime);
-@@ -10819,6 +10856,12 @@ PMHaltWorker::work( PMHaltWorker * me )
- 			me->timeout   = false;
- 			IOLockUnlock(me->lock);
- 
-+#if defined(__arm64__) && defined(XNU_VM_GUEST)
-+			piano_reboot_set_stage2("pm:drv:", service->getName());
-+			if (piano_halt_trace) {
-+				printf("piano-halt: driver %s::systemWillShutdown ->\n", service->getName());
-+			}
-+#endif
- 			service->systemWillShutdown( gPMHaltMessageType);
- 
- 			// Wait for driver acknowledgement

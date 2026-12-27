@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Best-effort early FSKit/lifs unmount helper on shutdown SIGTERM.
+     launchd signals daemons and fskitd concurrently with no strict ordering guarantee,
+     so kernel patch 0033 (MNTK_SYSTEM on Data + 60 s reboot watchdog) remains authoritative. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.piano.shutdown-unmount</string>
