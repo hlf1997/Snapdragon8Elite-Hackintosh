@@ -34,6 +34,12 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *handle, int flags, int argc, co
     if (geteuid() || pam_get_item(handle, PAM_SERVICE, &service) != PAM_SUCCESS || !service)
         return PAM_IGNORE;
     bool lock = !strcmp(service, "screensaver") || !strcmp(service, "screensaver_new");
+    if (!lock && strcmp(service, "sudo") && strcmp(service, "sudo_local")) {
+        return PAM_IGNORE;
+    }
+    const void *rhost = NULL;
+    if (pam_get_item(handle, PAM_RHOST, &rhost) == PAM_SUCCESS && rhost && ((const char *)rhost)[0])
+        return PAM_IGNORE;
     uint32_t lock_value = 0;
     if (lock) {
         const void *tok = NULL;
@@ -43,12 +49,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *handle, int flags, int argc, co
             if (s[0] == ' ' && s[1] == '\0') lock_value = 1;
             else return PAM_IGNORE;
         }
-    } else if (strcmp(service, "sudo") && strcmp(service, "sudo_local")) {
-        return PAM_IGNORE;
     } else {
-        const void *rhost = NULL;
-        if (pam_get_item(handle, PAM_RHOST, &rhost) == PAM_SUCCESS && rhost && ((const char *)rhost)[0])
-            return PAM_IGNORE;
         struct auditinfo_addr aia;
         memset(&aia, 0, sizeof(aia));
         if (getaudit_addr(&aia, sizeof(aia)) != 0 ||

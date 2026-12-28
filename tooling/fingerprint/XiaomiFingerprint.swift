@@ -2,6 +2,7 @@
 import AppKit
 import CoreGraphics
 import Darwin
+import IOKit.pwr_mgt
 import SwiftUI
 
 struct Finger: Identifiable, Sendable {
@@ -1131,66 +1132,190 @@ private final class LockHudModel: ObservableObject {
     @Published var seq: Int = 0
 }
 
+private struct ShakeEffect: GeometryEffect {
+    var animatableData: CGFloat
+    var amplitude: CGFloat = 7
+    var shakes: CGFloat = 3
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        let offset = amplitude * sin(animatableData * .pi * 2 * shakes) * (1 - animatableData * 0.45)
+        return ProjectionTransform(CGAffineTransform(translationX: offset, y: 0))
+    }
+}
+
 private struct LockHudPillView: View {
     @ObservedObject var model: LockHudModel
-    @State private var shake = false
+    @State private var scanAngle: Double = 0
+    @State private var scanPulse = false
+    @State private var breathe = false
+    @State private var shakeTrigger: CGFloat = 0
+    @State private var shakeAmp: CGFloat = 8
+    @State private var matchRing: CGFloat = 0
+
+    private var isScanning: Bool { model.phase == "scanning" }
+    private var isMatched: Bool { model.phase == "matched" }
+    private var isNoMatch: Bool { model.phase == "no_match" }
+    private var isRetry: Bool { model.phase == "retry" }
+    private var isReady: Bool { model.phase == "ready" }
 
     private var iconName: String {
-        switch model.phase {
-        case "matched": return "checkmark.circle.fill"
-        case "no_match": return "xmark.circle.fill"
-        case "retry": return "exclamationmark.circle.fill"
-        default: return "touchid"
-        }
+        isMatched ? "checkmark" : "touchid"
     }
+
+    private var appleBlue: Color { Color(red: 0.04, green: 0.52, blue: 1.0) }
+    private var appleCyan: Color { Color(red: 0.40, green: 0.82, blue: 1.0) }
 
     private var tint: Color {
         switch model.phase {
-        case "matched": return jade
-        case "no_match": return .red
-        case "retry": return .orange
-        case "scanning": return rose
+        case "matched": return Color(red: 0.19, green: 0.82, blue: 0.35)
+        case "no_match": return Color(red: 1.0, green: 0.27, blue: 0.23)
+        case "retry": return Color(red: 1.0, green: 0.62, blue: 0.04)
+        case "scanning": return appleBlue
         default: return .white
         }
     }
 
-    private var title: String {
+    private var glyphColor: Color {
         switch model.phase {
-        case "scanning": return "正在验证指纹…"
-        case "matched": return "指纹已通过 · 正在解锁"
-        case "no_match": return "指纹未匹配，请重试或输入密码"
-        case "retry": return "请完整轻放手指重试"
-        default: return "请输入密码或按指纹解锁"
+        case "scanning": return Color(red: 0.88, green: 0.96, blue: 1.0)
+        case "ready": return .white.opacity(breathe ? 0.96 : 0.72)
+        default: return tint
         }
     }
 
+    private var badgeScale: CGFloat {
+        if isScanning { return 1.24 }
+        if isMatched { return 1.14 }
+        return 1.0
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: iconName)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(tint)
-                .frame(width: 22, height: 22)
-                .background(tint.opacity(model.phase == "ready" ? 0.14 : 0.22), in: Circle())
-            Text(title)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.95))
-                .lineLimit(1)
+        ZStack {
+            // Expanding Apple-style blue sonar ripple while actively scanning
+            if isScanning {
+                Circle()
+                    .stroke(appleCyan.opacity(scanPulse ? 0.0 : 0.62), lineWidth: 2.0)
+                    .frame(width: 50, height: 50)
+                    .scaleEffect(scanPulse ? 1.62 : 1.08)
+                    .transition(.opacity)
+            }
+
+            // Ambient radial glow behind the glass badge
+            Circle()
+                .fill(tint.opacity(isScanning ? 0.38 : (isMatched ? 0.30 : (isNoMatch || isRetry ? 0.22 : 0.0))))
+                .frame(width: 60, height: 60)
+                .blur(radius: isScanning ? 11 : 8)
+                .scaleEffect(isScanning ? 1.15 : 1.0)
+                .animation(.spring(response: 0.26, dampingFraction: 0.68), value: model.phase)
+
+            // Entire circular badge scales up unmistakably on touch / scan
+            ZStack {
+                Circle()
+                    .fill(.ultraThinMaterial)
+                    .frame(width: 50, height: 50)
+                    .environment(\.colorScheme, .dark)
+                    .overlay {
+                        Circle()
+                            .strokeBorder(
+                                tint.opacity(isScanning ? 0.55 : (isMatched || isNoMatch || isRetry ? 0.50 : (breathe ? 0.32 : 0.16))),
+                                lineWidth: isScanning ? 1.4 : 1.0
+                            )
+                    }
+                    .shadow(color: (isScanning ? appleBlue : .black).opacity(isScanning ? 0.42 : 0.28),
+                            radius: isScanning ? 10 : 7, y: 3)
+
+                // Scanning luminous orbital sweep ring (Apple Blue -> Cyan)
+                if isScanning {
+                    Circle()
+                        .trim(from: 0.0, to: 0.42)
+                        .stroke(
+                            AngularGradient(
+                                gradient: Gradient(colors: [appleBlue.opacity(0.0), appleBlue.opacity(0.65), appleCyan]),
+                                center: .center,
+                                startAngle: .degrees(0),
+                                endAngle: .degrees(152)
+                            ),
+                            style: StrokeStyle(lineWidth: 2.8, lineCap: .round)
+                        )
+                        .frame(width: 47, height: 47)
+                        .rotationEffect(.degrees(scanAngle))
+                        .transition(.opacity)
+                }
+
+                // Matched full-circle completion ring
+                if isMatched {
+                    Circle()
+                        .trim(from: 0.0, to: matchRing)
+                        .stroke(tint, style: StrokeStyle(lineWidth: 2.6, lineCap: .round))
+                        .frame(width: 47, height: 47)
+                        .rotationEffect(.degrees(-90))
+                        .transition(.opacity)
+                }
+
+                // Central Apple Touch ID / Checkmark glyph
+                Image(systemName: iconName)
+                    .font(.system(size: isMatched ? 21 : 25, weight: isMatched ? .semibold : .regular))
+                    .foregroundStyle(glyphColor)
+                    .shadow(color: isScanning ? appleCyan.opacity(0.65) : .clear, radius: isScanning ? 5 : 0)
+                    .scaleEffect(isScanning ? 1.08 : (isMatched ? 1.06 : 1.0))
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .scaleEffect(badgeScale)
+            .animation(.spring(response: 0.24, dampingFraction: 0.60), value: model.phase)
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .environment(\.colorScheme, .dark)
-        .overlay {
-            Capsule().strokeBorder(tint.opacity(model.phase == "ready" ? 0.25 : 0.55), lineWidth: 0.85)
+        .modifier(ShakeEffect(animatableData: shakeTrigger, amplitude: shakeAmp))
+        .onAppear {
+            syncAnimations(for: model.phase)
         }
-        .shadow(color: .black.opacity(0.24), radius: 5, y: 2)
-        .offset(x: shake ? -6 : 0)
-        .animation(.default.repeatCount(3, autoreverses: true).speed(6), value: shake)
+        .onChange(of: model.phase) { _, phase in
+            syncAnimations(for: phase)
+        }
         .onChange(of: model.seq) { _, _ in
-            if model.phase == "no_match" || model.phase == "retry" { shake.toggle() }
+            if model.phase == "no_match" || model.phase == "retry" {
+                shakeAmp = model.phase == "no_match" ? 8 : 4.5
+                shakeTrigger = 0
+                withAnimation(.easeOut(duration: 0.38)) {
+                    shakeTrigger = 1
+                }
+            }
         }
-        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    }
+
+    private func syncAnimations(for phase: String) {
+        if phase == "ready" {
+            breathe = false
+            withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
+                breathe = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.12)) {
+                breathe = false
+            }
+        }
+        if phase == "scanning" {
+            scanAngle = 0
+            withAnimation(.linear(duration: 0.72).repeatForever(autoreverses: false)) {
+                scanAngle = 360
+            }
+            scanPulse = false
+            withAnimation(.easeOut(duration: 0.85).repeatForever(autoreverses: false)) {
+                scanPulse = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.14)) {
+                scanAngle = 0
+                scanPulse = false
+            }
+        }
+        if phase == "matched" {
+            matchRing = 0
+            withAnimation(.easeOut(duration: 0.22)) {
+                matchRing = 1
+            }
+        } else {
+            matchRing = 0
+        }
     }
 }
 
@@ -1266,8 +1391,17 @@ private final class LockHudController: NSObject, NSApplicationDelegate {
     private let model = LockHudModel()
     private let skySpace = SkyLightLockSpace()
     private var timer: Timer?
+    private var currentPollInterval: TimeInterval = 0
     private var lastSeq = -1
     private var lastLocked = false
+    private var needsPresent = true
+    private var lastScreenFrame: NSRect = .zero
+    private var lastHudStatKey: (ino: UInt64, sec: Int, nsec: Int) = (0, 0, 0)
+    private var cachedHudState: (String, Int)?
+    private var activityAssertion: IOPMAssertionID = 0
+    private var displaySleepAssertion: IOPMAssertionID = 0
+    private var lastActivityBump: CFAbsoluteTime = 0
+    private var keepAwakeUntil: CFAbsoluteTime = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let dnc = DistributedNotificationCenter.default()
@@ -1276,15 +1410,82 @@ private final class LockHudController: NSObject, NSApplicationDelegate {
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(self, selector: #selector(screenWoke), name: NSWorkspace.screensDidWakeNotification, object: nil)
         ws.addObserver(self, selector: #selector(screenWoke), name: NSWorkspace.didWakeNotification, object: nil)
-        timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
+        setPolling(fast: false)
         tick()
     }
 
-    @objc private func screenLocked() { lastLocked = true; tick() }
-    @objc private func screenUnlocked() { lastLocked = false; hide() }
-    @objc private func screenWoke() { tick() }
+    func applicationWillTerminate(_ notification: Notification) {
+        releaseDisplayKeepAwake()
+    }
+
+    private func setPolling(fast: Bool) {
+        let interval: TimeInterval = fast ? 0.04 : 0.25
+        guard currentPollInterval != interval else { return }
+        timer?.invalidate()
+        currentPollInterval = interval
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+    }
+
+    private func bumpUserActivity(holdSeconds: Double) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastActivityBump >= 0.45 {
+            lastActivityBump = now
+            var id = activityAssertion
+            let rc = IOPMAssertionDeclareUserActivity("XiaomiFingerprintTouch" as CFString,
+                                                      kIOPMUserActiveLocal, &id)
+            if rc == kIOReturnSuccess {
+                activityAssertion = id
+            }
+        }
+        keepAwakeUntil = max(keepAwakeUntil, now + holdSeconds)
+        acquireDisplayKeepAwake()
+    }
+
+    private func acquireDisplayKeepAwake() {
+        guard displaySleepAssertion == 0 else { return }
+        var id: IOPMAssertionID = 0
+        let rc = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            "XiaomiFingerprintRecognition" as CFString,
+            &id
+        )
+        if rc == kIOReturnSuccess {
+            displaySleepAssertion = id
+        }
+    }
+
+    private func releaseDisplayKeepAwake() {
+        keepAwakeUntil = 0
+        if displaySleepAssertion != 0 {
+            IOPMAssertionRelease(displaySleepAssertion)
+            displaySleepAssertion = 0
+        }
+    }
+
+    private func updateDisplayKeepAwake(phase: String, changed: Bool) {
+        let now = CFAbsoluteTimeGetCurrent()
+        switch phase {
+        case "scanning":
+            // Keep screen awake continuously while finger is touching / scanning,
+            // plus a 4s grace window so consecutive attempts never dim mid-retry.
+            bumpUserActivity(holdSeconds: 4.0)
+        case "retry", "no_match", "matched":
+            if changed {
+                bumpUserActivity(holdSeconds: 4.0)
+            }
+        default:
+            if displaySleepAssertion != 0 && now >= keepAwakeUntil {
+                releaseDisplayKeepAwake()
+            }
+        }
+    }
+
+    @objc private func screenLocked() { lastLocked = true; needsPresent = true; setPolling(fast: true); tick() }
+    @objc private func screenUnlocked() { lastLocked = false; setPolling(fast: false); hide() }
+    @objc private func screenWoke() { needsPresent = true; tick() }
 
     private func isScreenLocked() -> Bool {
         guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return lastLocked }
@@ -1295,24 +1496,38 @@ private final class LockHudController: NSObject, NSApplicationDelegate {
     }
 
     private func readHudState() -> (String, Int)? {
+        var st = stat()
+        guard lstat("/var/run/piano-fp-lock.json", &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == 0,
+              st.st_size > 0, st.st_size < 1024 else {
+            lastHudStatKey = (0, 0, 0)
+            cachedHudState = nil
+            return nil
+        }
+        let key = (UInt64(st.st_ino), st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec)
+        if key == lastHudStatKey, let cached = cachedHudState {
+            return cached
+        }
         let fd = open("/var/run/piano-fp-lock.json", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
-        var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == 0,
-              st.st_size > 0, st.st_size < 1024 else { return nil }
-        var data = Data(count: Int(st.st_size))
+        var fst = stat()
+        guard fstat(fd, &fst) == 0, (fst.st_mode & S_IFMT) == S_IFREG, fst.st_uid == 0,
+              fst.st_size > 0, fst.st_size < 1024 else { return nil }
+        var data = Data(count: Int(fst.st_size))
         let n = data.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
         guard n == data.count,
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let phase = obj["phase"] as? String,
               let seq = (obj["seq"] as? NSNumber)?.intValue else { return nil }
+        lastHudStatKey = (UInt64(fst.st_ino), fst.st_mtimespec.tv_sec, fst.st_mtimespec.tv_nsec)
+        cachedHudState = (phase, seq)
         return (phase, seq)
     }
 
     private func ensurePanel() -> NSPanel {
         if let panel { return panel }
-        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 340, height: 72),
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 116, height: 116),
                         styleMask: [.borderless, .nonactivatingPanel],
                         backing: .buffered, defer: false)
         p.isOpaque = false
@@ -1329,32 +1544,39 @@ private final class LockHudController: NSObject, NSApplicationDelegate {
         return p
     }
 
-    private func position(_ p: NSPanel) {
+    private func positionIfNeeded(_ p: NSPanel, force: Bool) {
         let screen = NSScreen.main ?? NSScreen.screens.first
         let frame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1600, height: 1068)
-        let w: CGFloat = 340
-        let h: CGFloat = 72
-        let x = frame.midX - w / 2
-        // Capsule spans y+16..y+52; placing panel at minY+6 keeps capsule cleanly below password box
-        // with full 16pt transparent shadow margin on every side (no rectangular clip).
-        let y = frame.minY + 6
-        p.setFrame(NSRect(x: x, y: y, width: w, height: h), display: true)
+        guard force || frame != lastScreenFrame else { return }
+        lastScreenFrame = frame
+        let size: CGFloat = 116
+        let x = frame.midX - size / 2
+        // 50pt badge (expands to 62pt on scan + sonar ripple) centered inside 116pt canvas.
+        let y = frame.minY + 4
+        p.setFrame(NSRect(x: x, y: y, width: size, height: size), display: true)
     }
 
     private func hide() {
+        releaseDisplayKeepAwake()
         skySpace.hide()
         panel?.orderOut(nil)
-        model.phase = "idle"
+        needsPresent = true
+        lastScreenFrame = .zero
+        if model.phase != "idle" {
+            model.phase = "idle"
+        }
     }
 
     private func tick() {
-        guard isScreenLocked() else {
-            if panel?.isVisible == true { hide() }
+        let locked = isScreenLocked()
+        setPolling(fast: locked)
+        guard locked else {
+            if panel?.isVisible == true || displaySleepAssertion != 0 { hide() }
             return
         }
         let state = readHudState()
         if let (phase, _) = state, phase == "disabled" {
-            if panel?.isVisible == true { hide() }
+            if panel?.isVisible == true || displaySleepAssertion != 0 { hide() }
             return
         }
         // Show immediately on screen lock / display wake even while daemon finishes waking sensor.
@@ -1367,15 +1589,21 @@ private final class LockHudController: NSObject, NSApplicationDelegate {
             effectivePhase = "ready"
             effectiveSeq = lastSeq < 0 ? 0 : lastSeq
         }
-        if effectiveSeq != lastSeq || model.phase != effectivePhase {
+        let changed = (effectiveSeq != lastSeq || model.phase != effectivePhase)
+        if changed {
             lastSeq = effectiveSeq
             model.phase = effectivePhase
             model.seq = effectiveSeq
         }
+        updateDisplayKeepAwake(phase: effectivePhase, changed: changed)
         let p = ensurePanel()
-        position(p)
-        p.orderFrontRegardless()
-        skySpace.attachAndShow(windowNumber: p.windowNumber)
+        let shouldPresent = needsPresent || !p.isVisible
+        positionIfNeeded(p, force: shouldPresent)
+        if shouldPresent {
+            p.orderFrontRegardless()
+            skySpace.attachAndShow(windowNumber: p.windowNumber)
+            needsPresent = false
+        }
     }
 }
 

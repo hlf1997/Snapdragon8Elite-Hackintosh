@@ -38,6 +38,7 @@ typedef struct {
 typedef void (*FpObserver)(const FpReply *, void *);
 bool fp_name_valid(const char [FP_NAME_BYTES]);
 FpCode fp_authorize(const FpRequest *, uid_t peer, uid_t owner);
+bool fp_peer_policy_allows(FpAction action, bool local_gui, bool is_lock_agent, bool screen_locked);
 bool fp_cancel_allowed(uid_t peer, uid_t actor, bool active);
 
 int fp_connect(void);

@@ -36,10 +36,11 @@ extern "C" {
 #endif
 
 enum {
-    PianoScmTagA830 = 0x41383330u,    // "A830"
-    PianoScmTagPower = 0x504f5752u,   // "POWR"
-    PianoScmTagVideo = 0x56494445u,   // "VIDE"
-    PianoScmTagCdsp = 0x43445350u,    // "CDSP"
+    PianoScmTagA830 = 0x41383330u,        // "A830"
+    PianoScmTagPower = 0x504f5752u,       // "POWR"
+    PianoScmTagVideo = 0x56494445u,       // "VIDE"
+    PianoScmTagCdsp = 0x43445350u,        // "CDSP"
+    PianoScmTagFingerprint = 0x46505254u, // "FPRT"
     PianoScmLockDefaultBoundMs = 30000,
     PianoScmLockReportMs = 1000,
 };

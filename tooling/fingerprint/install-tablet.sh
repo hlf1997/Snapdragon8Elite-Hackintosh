@@ -12,6 +12,7 @@ daemon_plist="/Library/LaunchDaemons/$daemon.plist"
 agent_plist="/Library/LaunchAgents/$agent.plist"
 app="Xiaomi Fingerprint.app"
 prefpane="XiaomiFingerprint.prefPane"
+hudapp="$prefpane/Contents/Helpers/XiaomiFingerprintHUD.app"
 pam_line="auth sufficient $base/bin/pam_piano_fp.so"
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
@@ -43,7 +44,7 @@ binaries=(piano-fp-cli piano-fpd piano-lock-agent pam_piano_fp.so)
 payloads=(1000 1001 1113-asp-0 1113-asp-1 1113-asp-2 1113-palm-0 1113-palm-1 1113-palm-2 1005 1014)
 sizes=(640 360 512020 512020 512020 512020 512020 512020 116 624)
 calibration=(gf_calibration.so gf_fdt_base.so gf_module_info_0.so gf_otp_info.so)
-for bin in "${binaries[@]}" "$app" "$prefpane"; do
+for bin in "${binaries[@]}" "$app" "$hudapp" "$prefpane"; do
   codesign --verify --strict "$out/$bin"
 done
 plutil -lint "$out/$daemon.plist" "$out/$agent.plist" >/dev/null
@@ -142,6 +143,7 @@ mkdir -p /Library/PreferencePanes
 rm -rf "/Library/PreferencePanes/$prefpane"
 ditto "$out/$prefpane" "/Library/PreferencePanes/$prefpane"
 chown -R root:wheel "/Library/PreferencePanes/$prefpane"
+codesign --verify --strict "/Library/PreferencePanes/$hudapp"
 codesign --verify --strict "/Library/PreferencePanes/$prefpane"
 
 launchctl bootstrap system "$daemon_plist"

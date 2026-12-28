@@ -26,6 +26,14 @@ static int g_locked_before_sleep = 0;
 static int g_sent_locked = -1;
 static pid_t g_hud_pid = -1;
 
+static void reap_exited_children(void) {
+    int st = 0;
+    pid_t pid;
+    while ((pid = waitpid(-1, &st, WNOHANG)) > 0) {
+        if (pid == g_hud_pid) g_hud_pid = -1;
+    }
+}
+
 static void stop_hud(void) {
     if (g_hud_pid > 0) {
         kill(g_hud_pid, SIGTERM);
@@ -33,6 +41,7 @@ static void stop_hud(void) {
         (void)waitpid(g_hud_pid, &st, WNOHANG);
         g_hud_pid = -1;
     }
+    reap_exited_children();
 }
 
 static void on_term(int sig) {
@@ -42,6 +51,7 @@ static void on_term(int sig) {
 }
 
 static void ensure_hud_running(void) {
+    reap_exited_children();
     if (g_hud_pid > 0) {
         int st = 0;
         pid_t r = waitpid(g_hud_pid, &st, WNOHANG);

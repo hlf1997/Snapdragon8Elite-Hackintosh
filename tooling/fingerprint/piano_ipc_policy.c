@@ -56,6 +56,21 @@ FpCode fp_authorize(const FpRequest *req, uid_t peer, uid_t owner) {
         return FP_SUCCESS;
     return FP_DENIED;
 }
+bool fp_peer_policy_allows(FpAction action, bool local_gui, bool is_lock_agent, bool screen_locked) {
+    if (action == FP_LOCK_EVENT) return local_gui && is_lock_agent;
+    switch (action) {
+        case FP_ENROLL:
+        case FP_VERIFY:
+        case FP_DELETE:
+        case FP_DELETE_ALL:
+        case FP_RENAME:
+        case FP_SUDO_SET:
+        case FP_LOCK_SET:
+            return local_gui && !screen_locked;
+        default:
+            return true;
+    }
+}
 bool fp_cancel_allowed(uid_t peer, uid_t actor, bool active) {
     return active && peer == actor;
 }

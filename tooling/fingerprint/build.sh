@@ -5,6 +5,7 @@ root="$(cd -- "$src/../.." && pwd)"
 out="$root/out/piano-fingerprint"
 app="Xiaomi Fingerprint.app"
 prefpane="XiaomiFingerprint.prefPane"
+hudapp="$prefpane/Contents/Helpers/XiaomiFingerprintHUD.app"
 stage="$(mktemp -d "${TMPDIR:-/tmp}/piano-fingerprint-build.XXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
 export CLANG_MODULE_CACHE_PATH="$stage/clang-cache"
@@ -16,33 +17,38 @@ swift="$(xcrun --sdk macosx --find swiftc)"
 common=(-target arm64-apple-macos27.0 -isysroot "$sdk" -std=c17 -O2 -Wall -Wextra -Werror
         -I "$root/drivers/PianoFingerprint")
 mkdir -p "$stage/$app/Contents/MacOS" "$stage/$app/Contents/Resources" \
-         "$stage/$prefpane/Contents/MacOS" "$stage/$prefpane/Contents/Resources"
+         "$stage/$prefpane/Contents/MacOS" "$stage/$prefpane/Contents/Resources" \
+         "$stage/$hudapp/Contents/MacOS" "$stage/$hudapp/Contents/Resources"
 "$cc" "${common[@]}" -c "$src/piano_ipc.c" -o "$stage/ipc.o"
 "$cc" "${common[@]}" -c "$src/piano_ipc_policy.c" -o "$stage/policy.o"
 ipc=("$stage/ipc.o" "$stage/policy.o")
 "$cc" "${common[@]}" "$src/piano_fp_cli.c" "${ipc[@]}" -o "$stage/piano-fp-cli"
 "$cc" "${common[@]}" "$src/piano_fpd.c" "$src/piano_fp_client.c" "$src/piano_gfpia.c" "$src/piano_fp_db.c" "${ipc[@]}" \
-  -framework IOKit -framework CoreFoundation -framework SystemConfiguration -o "$stage/piano-fpd"
+  -lbsm -framework IOKit -framework CoreFoundation -framework SystemConfiguration -o "$stage/piano-fpd"
 "$cc" "${common[@]}" "$src/piano_lock_agent.c" "${ipc[@]}" -framework IOKit -framework CoreFoundation -framework CoreGraphics -o "$stage/piano-lock-agent"
 "$cc" "${common[@]}" -bundle "$src/pam_piano_fp.c" "${ipc[@]}" -lpam -o "$stage/pam_piano_fp.so"
 "$swift" -target arm64-apple-macos27.0 -sdk "$sdk" -swift-version 5 -module-cache-path "$stage/swift-cache" \
   -parse-as-library -O -import-objc-header "$src/piano_ipc.h" "$src/XiaomiFingerprint.swift" "${ipc[@]}" \
-  -framework SwiftUI -framework AppKit -framework CoreGraphics \
+  -framework SwiftUI -framework AppKit -framework CoreGraphics -framework IOKit \
   -o "$stage/$app/Contents/MacOS/Xiaomi Fingerprint"
 "$swift" -target arm64-apple-macos27.0 -sdk "$sdk" -swift-version 5 -module-cache-path "$stage/swift-cache" \
   -parse-as-library -O -DPREFPANE -emit-library -Xlinker -bundle \
   -import-objc-header "$src/piano_ipc.h" "$src/XiaomiFingerprint.swift" "$src/XiaomiFingerprintPrefPane.swift" "${ipc[@]}" \
-  -framework SwiftUI -framework AppKit -framework CoreGraphics -framework PreferencePanes \
+  -framework SwiftUI -framework AppKit -framework CoreGraphics -framework IOKit -framework PreferencePanes \
   -o "$stage/$prefpane/Contents/MacOS/XiaomiFingerprint"
 xcrun swift "$src/make_icon.swift" "$stage/$app/Contents/Resources/AppIcon.icns"
 cp "$stage/$app/Contents/Resources/AppIcon.icns" "$stage/$prefpane/Contents/Resources/AppIcon.icns"
+cp "$stage/$app/Contents/MacOS/Xiaomi Fingerprint" "$stage/$hudapp/Contents/MacOS/Xiaomi Fingerprint"
+cp "$stage/$app/Contents/Resources/AppIcon.icns" "$stage/$hudapp/Contents/Resources/AppIcon.icns"
 cp "$src/Info.plist" "$stage/$app/Contents/Info.plist"
 cp "$src/PrefPane-Info.plist" "$stage/$prefpane/Contents/Info.plist"
-plutil -lint "$src/Info.plist" "$src/PrefPane-Info.plist" "$src/piano-fpd.entitlements" \
+cp "$src/HUD-Info.plist" "$stage/$hudapp/Contents/Info.plist"
+plutil -lint "$src/Info.plist" "$src/PrefPane-Info.plist" "$src/HUD-Info.plist" "$src/piano-fpd.entitlements" \
   "$src/org.unixnu.piano-fingerprint.plist" "$src/org.unixnu.piano-fingerprint.lock-agent.plist"
 
 binaries=(piano-fp-cli piano-fpd piano-lock-agent pam_piano_fp.so)
-for binary in "${binaries[@]}" "$app" "$prefpane"; do
+# Sign nested helper bundle inner-first before signing the enclosing prefPane.
+for binary in "${binaries[@]}" "$app" "$hudapp" "$prefpane"; do
   if [[ "$binary" == "piano-fpd" ]]; then
     codesign --force --sign - --pagesize 4096 --entitlements "$src/piano-fpd.entitlements" "$stage/$binary"
   else
@@ -51,6 +57,7 @@ for binary in "${binaries[@]}" "$app" "$prefpane"; do
   codesign --verify --strict --verbose=2 "$stage/$binary"
 done
 codesign --verify --strict --verbose=2 "$stage/$app/Contents/MacOS/Xiaomi Fingerprint"
+codesign --verify --strict --verbose=2 "$stage/$hudapp/Contents/MacOS/Xiaomi Fingerprint"
 codesign --verify --strict --verbose=2 "$stage/$prefpane/Contents/MacOS/XiaomiFingerprint"
 mkdir -p "$out"
 for binary in "${binaries[@]}"; do
@@ -65,7 +72,10 @@ done
 for script in install-tablet.sh uninstall-tablet.sh; do
   install -m 0755 "$src/$script" "$out/$script"
 done
-for binary in "${binaries[@]}" "$app/Contents/MacOS/Xiaomi Fingerprint" "$prefpane/Contents/MacOS/XiaomiFingerprint"; do
+for binary in "${binaries[@]}" \
+              "$app/Contents/MacOS/Xiaomi Fingerprint" \
+              "$hudapp/Contents/MacOS/Xiaomi Fingerprint" \
+              "$prefpane/Contents/MacOS/XiaomiFingerprint"; do
   printf '%s\n' "$out/$binary"
 done > "$out/trustcache-executables.txt"
 cat "$out/trustcache-executables.txt"

@@ -279,7 +279,8 @@ static void verify_and_cancel() {
     // Real-hardware macOS HAT: version==0, full 64-bit challenge, non-zero auth_id, auth_type==0, zero HMAC.
     f.rounds = {{2,2,8,0,0,0}, {0x80,2,7,0,0,f.fid,1,0,0x353491342d4202c2ULL,0}};
     GfFinger finger;
-    assert(gf_verify(&f.engine, 2000, kChallenge, Fixture::go, nullptr, &f, &finger) == GF_OK);
+    assert(gf_verify(&f.engine, 2000, kChallenge, Fixture::go, Fixture::progress, &f, &finger) == GF_OK);
+    assert((f.events == std::vector<unsigned>{GF_EVENT_DOWN, GF_EVENT_MATCH}));
     assert(finger.fid == f.fid && f.sequence == kChallenge && f.commands.back() == 1009);
     for (unsigned i = 0; i < 0x45; ++i) assert(!f.engine.irq_payload[0x2ac + i]);
     // KeyMint-populated HAT (auth_type == BE 2) is also accepted.

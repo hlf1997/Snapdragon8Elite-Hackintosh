@@ -20,7 +20,7 @@ extern unsigned long gPhysBase, gPhysSize;
 namespace pianofp {
 namespace {
 
-PIANO_SCM_KERNEL_LOCK(gScmLock, 0x46505254u, "PianoFingerprint"); // FPRT
+PIANO_SCM_KERNEL_LOCK(gScmLock, PianoScmTagFingerprint, "PianoFingerprint");
 
 class ScmLock {
 public:
@@ -110,20 +110,20 @@ bool overlapsXnuDram(uint64_t pa, uint64_t bytes) {
     return pa < xnuEnd && (pa + bytes) > xnuStart;
 }
 
-bool canBorrowCdsp() {
+uint32_t queryCdspActiveMode() {
     uint32_t cdspArg = 0;
     if (PE_parse_boot_argn("piano-cdsp", &cdspArg, sizeof(cdspArg)) && cdspArg != 0)
-        return false;
+        return cdspArg;
     if (OSDictionary *matching = IOService::serviceMatching("PianoCdsp")) {
         OSIterator *it = IOService::getMatchingServices(matching);
         matching->release();
         if (it) {
             OSObject *svc = it->getNextObject();
             it->release();
-            if (svc) return false;
+            if (svc) return 1;
         }
     }
-    return true;
+    return 0;
 }
 
 } // namespace
@@ -308,8 +308,8 @@ bool Qtee::allocate(Region &region, uint32_t bytes, Usage usage) {
     // Fallback for large TA images (e.g. 11.7 MiB gfpia.mdt) when XNU contiguous RAM is fragmented:
     // use the 25 MiB <4 GiB EfiReserved CDSP carveout (PIANO_CDSP_FW_BASE) transiently during TA load,
     // only when PianoCdsp is inactive and the range does not overlap XNU-managed DRAM.
-    if (largeTa && size <= PIANO_CDSP_FW_BYTES && !cdspBusy_ &&
-        canBorrowCdsp() && !overlapsXnuDram(PIANO_CDSP_FW_BASE, size)) {
+    if (pianofp::canBorrowCdsp(usage, size, queryCdspActiveMode(), cdspBusy_) &&
+        !overlapsXnuDram(PIANO_CDSP_FW_BASE, size)) {
         const uint64_t pa = PIANO_CDSP_FW_BASE;
         auto *devMem = IODeviceMemory::withRange(pa, size);
         auto *map = devMem ? devMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;

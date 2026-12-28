@@ -162,6 +162,8 @@ bool PianoFingerprint::start(IOService *provider) {
     qtee_.preallocateTaBuffer();
     if (pianopower::join(this) != kIOReturnSuccess) {
         PMstop();
+        qtee_.shutdown();
+        qtee_.releasePreallocatedTaBuffer();
         return false;
     }
     pmJoined_ = true;
@@ -199,6 +201,8 @@ void PianoFingerprint::stop(IOService *provider) {
 }
 
 void PianoFingerprint::free() {
+    qtee_.shutdown();
+    qtee_.releasePreallocatedTaBuffer();
     if (powerCall_) thread_call_free(powerCall_);
     if (resetMap_) resetMap_->release();
     if (irqMap_) irqMap_->release();

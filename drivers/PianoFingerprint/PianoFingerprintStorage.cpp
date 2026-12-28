@@ -130,7 +130,7 @@ int transfer(vnode_t vp, enum uio_rw direction, void *data, uint32_t count, uint
     return 0;
 }
 
-int flushVnode(vnode_t vp) { return VNOP_FSYNC(vp, MNT_WAIT, context()); }
+int flushVnode(vnode_t vp, int wait = MNT_WAIT) { return VNOP_FSYNC(vp, wait, context()); }
 
 void finishLookup(nameidata &nd) {
     nameidone(&nd);
@@ -432,7 +432,9 @@ int Storage::backupFile(const Path &path) {
     }
     vnode_close(source, FREAD, context());
     if (target) {
-        if (!error) error = flushVnode(target);
+        // The original file remains untouched until writePath() renames the new
+        // version, so MNT_NOWAIT avoids a second blocking fsync under ScmLock.
+        if (!error) error = flushVnode(target, MNT_NOWAIT);
         const int closed = vnode_close(target, FWRITE, context());
         if (!error) error = closed;
     }

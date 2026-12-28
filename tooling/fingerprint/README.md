@@ -24,14 +24,16 @@ has no account association and cannot pass broker authentication.
 From the macOS build host, run these commands.
 
 ```sh
-bash v070-src/userland/piano-fingerprint/tests/run.sh
-bash v070-src/userland/piano-fingerprint/build.sh
+bash drivers/PianoFingerprint/tests/run-userland.sh
+bash tooling/fingerprint/build.sh
 ```
 
-The build uses an arm64 macOS SDK and emits 4 KiB ad-hoc CodeDirectories.
-Add all paths in `v070-src/out/piano-fingerprint/trustcache-executables.txt`
-to the tablet's matching trust cache before staging the output directory.
-The list contains the app bundle's Mach-O path.
+The build uses an arm64 macOS SDK and emits 4 KiB ad-hoc CodeDirectories
+(including nested inner-first signing of `XiaomiFingerprintHUD.app` inside
+`XiaomiFingerprint.prefPane`). Add all paths in
+`out/piano-fingerprint/trustcache-executables.txt` to the tablet's matching
+trust cache before staging the output directory. The list contains the app
+bundle, preference pane, and lock-screen HUD Mach-O paths.
 
 On the tablet, supply a separate directory with these inputs from the same unit.
 
@@ -43,11 +45,14 @@ persist/data/fingerprint_version
 ```
 
 Run `sudo ./install-tablet.sh LOCAL_USER ASSET_DIRECTORY` from the staged build
-output. It provisions the runtime tree, app, LaunchDaemon, and Aqua LaunchAgent.
-Existing QTEE seed files are retained. Install with `--enable-sudo-pam` to append
-the optional `sudo_local` entry. Enable the sudo toggle in the app after
-enrolling. Run `sudo ./uninstall-tablet.sh` to remove the PAM entry and runtime
-executables while retaining enrollment metadata and the QTEE store.
+output. It provisions the runtime tree, app, preference pane (with nested
+`XiaomiFingerprintHUD.app`), LaunchDaemon, and Aqua LaunchAgent. Existing QTEE
+seed files are retained. Pass `--enable-sudo-pam` to append the optional
+`sudo_local` entry and/or `--enable-lock-pam` to add `pam_piano_fp.so` to
+`/etc/pam.d/screensaver` and `/etc/pam.d/screensaver_new`. Enable the
+corresponding toggles in the app or System Settings pane after enrolling. Run
+`sudo ./uninstall-tablet.sh` to remove the PAM entries and runtime executables
+while retaining enrollment metadata and the QTEE store.
 
 Use the CLI from the enrolled owner's account for `enroll`, `verify`, `list`,
 `rename`, `delete`, `delete-all`, and `cancel`. Both the owner and root can run
@@ -64,9 +69,14 @@ missing, disabled, or failed fingerprint authentication so the existing
 password module can run. Sudo end-to-end behavior and HAT interoperability
 require qualification on the tablet.
 
-The Aqua agent reports lock state and can refresh screen-on state. The UI
-persists a lock-screen preference and reports native fingerprint unlock as
-unavailable. The furnished sheng implementation requires a native
-CryptoTokenKit identity backed by a qualified KeyMint challenge/signing path
-for this feature. Phase 2A lacks that backend. Screen lock and password entry
-are handled by the native macOS login window.
+The Aqua agent (`piano-lock-agent`) enforces screen lock across sleep/wake,
+supervises `XiaomiFingerprintHUD.app` (`--lock-hud`), and reports console lock
+state changes to `piano-fpd` over an authenticated local GUI session. When
+`--enable-lock-pam` is installed and the lock-screen toggle is enabled in the
+app/PreferencePane, `piano-fpd` continuously watches the sensor while the
+console is locked, publishes HUD phases to `/var/run/piano-fp-lock.json`, issues
+a short-lived hardware-verified lock receipt upon a valid GFPIA match, and
+triggers `pam_piano_fp.so` (`screensaver` / `screensaver_new`) to complete
+native lock-screen unlock without storing the account password. Management
+actions (`enroll`, `delete`, `delete-all`, `rename`, policy toggles) require an
+unlocked local graphical session belonging to the configured owner.

@@ -48,6 +48,28 @@ static void permissions() {
     assert(!fp_cancel_allowed(other, owner, true));
     assert(!fp_cancel_allowed(owner, owner, false));
 }
+static void peer_policy() {
+    // Only the installed piano-lock-agent in a local GUI session may send FP_LOCK_EVENT.
+    assert(fp_peer_policy_allows(FP_LOCK_EVENT, true, true, false));
+    assert(fp_peer_policy_allows(FP_LOCK_EVENT, true, true, true));
+    assert(!fp_peer_policy_allows(FP_LOCK_EVENT, true, false, false));
+    assert(!fp_peer_policy_allows(FP_LOCK_EVENT, false, true, false));
+    assert(!fp_peer_policy_allows(FP_LOCK_EVENT, false, false, true));
+
+    // Management and interactive verify require an unlocked local GUI session.
+    for (FpAction act : {FP_ENROLL, FP_VERIFY, FP_DELETE, FP_DELETE_ALL, FP_RENAME, FP_SUDO_SET, FP_LOCK_SET}) {
+        assert(fp_peer_policy_allows(act, true, false, false));
+        assert(!fp_peer_policy_allows(act, false, false, false));
+        assert(!fp_peer_policy_allows(act, true, false, true));
+        assert(!fp_peer_policy_allows(act, false, false, true));
+    }
+
+    // Read-only / PAM actions are not blocked by the management session gate.
+    for (FpAction act : {FP_PING, FP_STATUS, FP_INIT, FP_PROBE_IRQ, FP_LIST, FP_CANCEL,
+                         FP_SUDO_CHECK, FP_SUDO_VERIFY, FP_LOCK_VERIFY}) {
+        assert(fp_peer_policy_allows(act, false, false, true));
+    }
+}
 static void framing() {
     FpRequest req{};
     req.version = FP_VERSION;
@@ -131,6 +153,7 @@ static void files() {
 }
 int main() {
     permissions();
+    peer_policy();
     framing();
     metadata();
     files();

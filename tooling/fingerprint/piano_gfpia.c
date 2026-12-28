@@ -288,11 +288,12 @@ static bool challenge_matches(const uint8_t *p, uint64_t challenge) {
     return auth_type == 0 || auth_type == 0x02000000;
 }
 static GfResult service_irq(GfEngine *e, bool enrollment, uint64_t challenge,
-                            GfContinue go, void *ctx, uint64_t deadline) {
+                            GfContinue go, GfProgress progress, void *ctx, uint64_t deadline) {
     uint8_t *p = e->irq_payload;
     memset(p, 0, GF_IRQ_BYTES);
     put32(p + 0x98, 1);
     put32(p + 0xa8, 0x200);
+    bool sent_down = false;
     for (unsigned round = 0; round < 32; ++round) {
         if (go && !go(ctx)) return GF_CANCELLED;
         if (e->io.monotonic_ms(e->io.ctx) >= deadline) return GF_TIMEOUT;
@@ -300,7 +301,12 @@ static GfResult service_irq(GfEngine *e, bool enrollment, uint64_t challenge,
         if (r != GF_OK) return r;
         GfEvent event = irq_event(p, e->last_goodix, enrollment);
         if (event.kind == GF_EVENT_MATCH && !challenge_matches(p, challenge)) return GF_PROTOCOL;
-        if (event.kind != GF_EVENT_NONE && e->pending.kind <= GF_EVENT_UP) e->pending = event;
+        if (!enrollment && event.kind == GF_EVENT_DOWN && !sent_down) {
+            sent_down = true;
+            if (progress) progress(ctx, event);
+        } else if (event.kind != GF_EVENT_NONE && e->pending.kind <= GF_EVENT_UP) {
+            e->pending = event;
+        }
         uint32_t step = get32(p + 0x98);
         if (step == 8) memset(p + 0x2f4, 0, 0x5a20);
         if (step != 2 && step != 4 && step != 5 && step != 8)
@@ -329,7 +335,7 @@ static GfResult capture(GfEngine *e, bool enrollment, uint64_t challenge, unsign
         bool latched_edge;
         do {
             uint32_t count = e->irq.count;
-            r = service_irq(e, enrollment, challenge, go, ctx, deadline);
+            r = service_irq(e, enrollment, challenge, go, progress, ctx, deadline);
             if (r != GF_OK) return r;
             r = rearm(e);
             if (r != GF_OK) return r;

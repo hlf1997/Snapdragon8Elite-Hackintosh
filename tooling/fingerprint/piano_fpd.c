@@ -9,10 +9,13 @@
 #endif
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <SystemConfiguration/SystemConfiguration.h>
+#include <bsm/audit.h>
+#include <bsm/libbsm.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <launch.h>
+#include <libproc.h>
 #include <mach/mach_time.h>
 #include <membership.h>
 #include <poll.h>
@@ -24,6 +27,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
@@ -31,6 +35,7 @@
 
 #define DB_PATH PIANO_FP_STORAGE_BASE "metadata.v1"
 #define OWNER_PATH PIANO_FP_STORAGE_BASE "owner"
+#define LOCK_AGENT_PATH PIANO_FP_STORAGE_BASE "bin/piano-lock-agent"
 #define PAM_PATH "/etc/pam.d/sudo_local"
 #define LOCK_PAM_PATH "/etc/pam.d/screensaver"
 #define LOCK_HUD_PATH "/var/run/piano-fp-lock.json"
@@ -119,6 +124,36 @@ static bool console_owner(void) {
     if (!name) return false;
     CFRelease(name);
     return uid == owner;
+}
+static void peer_inspect(int fd, bool *local_gui, bool *is_lock_agent) {
+    *local_gui = false;
+    *is_lock_agent = false;
+    audit_token_t tok;
+    socklen_t len = sizeof(tok);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &tok, &len) != 0 || len != sizeof(tok)) return;
+    auditinfo_addr_t aia;
+    memset(&aia, 0, sizeof(aia));
+    aia.ai_asid = audit_token_to_asid(tok);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    int audit_rc = auditon(A_GETSINFO_ADDR, &aia, (int)sizeof(aia));
+#pragma clang diagnostic pop
+    if (audit_rc == 0 &&
+        !(aia.ai_flags & AU_SESSION_FLAG_IS_REMOTE) &&
+        (aia.ai_flags & AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS)) {
+        *local_gui = true;
+    }
+    pid_t pid = audit_token_to_pid(tok);
+    if (pid > 0 && storage_tree_safe()) {
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        struct stat st;
+        if (proc_pidpath(pid, path, (uint32_t)sizeof(path)) > 0 &&
+            strcmp(path, LOCK_AGENT_PATH) == 0 &&
+            lstat(LOCK_AGENT_PATH, &st) == 0 &&
+            S_ISREG(st.st_mode) && st.st_uid == 0 && !(st.st_mode & 0022)) {
+            *is_lock_agent = true;
+        }
+    }
 }
 static bool pam_entry_installed(const char *path) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -248,6 +283,7 @@ static FpCode metadata_error(FpReply *reply) {
     return FP_FAILED;
 }
 static FpCode set_policy(const FpRequest *req, FpDb *db, FpReply *reply) {
+    if (!console_owner() || atomic_load(&screen_locked)) return FP_DENIED;
     uint32_t flag = req->action == FP_SUDO_SET ? FP_SUDO_ENABLED : FP_LOCK_REQUESTED;
     if (req->value && flag == FP_SUDO_ENABLED && (!db->count || !pam_installed())) {
         strlcpy(reply->message, "Enroll a finger and install the opt-in sudo_local entry first.", sizeof(reply->message));
@@ -361,6 +397,7 @@ static FpCode enroll(Task *task, const FpRequest *req, FpDb *db, FpReply *reply)
     return FP_SUCCESS;
 }
 static FpCode remove_owned(Task *task, FpDb *db, const FpRequest *req, FpReply *reply) {
+    if (!console_owner() || atomic_load(&screen_locked)) return FP_DENIED;
     for (size_t i = db->count; i > 0; --i) {
         GfFinger id = db->records[i - 1].id;
         if (req->action == FP_DELETE && id.fid != req->fid) continue;
@@ -446,6 +483,7 @@ static FpCode perform(Task *task, const FpRequest *req, FpReply *reply) {
             return result;
         }
         case FP_RENAME: {
+            if (!console_owner() || atomic_load(&screen_locked)) return FP_DENIED;
             FpRecord *record = fp_db_find(&db, (GfFinger){GF_GROUP, req->fid});
             if (!record) return FP_NOT_FOUND;
             memcpy(record->name, req->name, sizeof(record->name));
@@ -558,7 +596,8 @@ static void publish_lock_hud(const char *phase) {
                        phase, seq, (unsigned)owner, (unsigned long long)ms);
     if (len <= 0 || (size_t)len >= sizeof(buf)) return;
     const char *tmp = LOCK_HUD_PATH ".tmp";
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    (void)unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return;
     ssize_t w = write(fd, buf, (size_t)len);
     (void)fchmod(fd, 0644);
@@ -570,6 +609,7 @@ static void publish_lock_hud(const char *phase) {
 static void lock_watch_progress(void *opaque, GfEvent event) {
     (void)opaque;
     if (event.kind == GF_EVENT_DOWN) publish_lock_hud("scanning");
+    else if (event.kind == GF_EVENT_UP) publish_lock_hud("ready");
     else if (event.kind == GF_EVENT_RETRY) publish_lock_hud("retry");
     else if (event.kind == GF_EVENT_NO_MATCH) publish_lock_hud("no_match");
     else if (event.kind == GF_EVENT_MATCH) publish_lock_hud("matched");
@@ -655,6 +695,7 @@ static void *lock_watch_thread(void *unused) {
             usleep(1400000);
             if (atomic_load(&screen_locked) && !atomic_load(&sleeping)) publish_lock_hud("ready");
         } else if (r == GF_TIMEOUT) {
+            if (atomic_load(&screen_locked) && !atomic_load(&sleeping)) publish_lock_hud("ready");
             usleep(150000);
         } else if (r != GF_CANCELLED) {
             syslog(LOG_WARNING, "piano-fpd: lock_watch sensor error=%u cmd=%u qtee=%d goodix=%u",
@@ -677,6 +718,13 @@ static void *serve(void *descriptor) {
     FpReply reply = {.frame = FP_RESULT};
     reply.flags = (pam_installed() ? FP_PAM_INSTALLED : 0) | (lock_pam_installed() ? FP_LOCK_READY : 0);
     reply.code = same_owner() ? fp_authorize(&req, task.peer, owner) : FP_DENIED;
+    if (reply.code == FP_SUCCESS) {
+        bool local_gui = false, is_lock_agent = false;
+        peer_inspect(fd, &local_gui, &is_lock_agent);
+        if (!fp_peer_policy_allows((FpAction)req.action, local_gui, is_lock_agent, atomic_load(&screen_locked))) {
+            reply.code = FP_DENIED;
+        }
+    }
     if (reply.code == FP_SUCCESS && req.action == FP_CANCEL) {
         pthread_mutex_lock(&operation);
         if (active && fp_cancel_allowed(task.peer, active->actor, true)) atomic_store(&active->cancelled, true);
