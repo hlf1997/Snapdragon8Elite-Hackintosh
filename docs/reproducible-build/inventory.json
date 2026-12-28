@@ -1883,7 +1883,7 @@
     {
       "path": "tooling/k27/build-native-piano-power.sh",
       "old_sha256": "e4955dc82e762a06941729a90a3d46010d77ad515f898676906944395e326dc9",
-      "new_sha256": "fb36417c64e1faee5b7cbda07cc8c6782e778fb47ca6bfd3247a2820bf260637",
+      "new_sha256": "7cdcdba8272489d2d86e4ecf2b4c17c95ab780b30610b9dbb5518ec78523069d",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -3467,7 +3467,7 @@
     {
       "path": "drivers/PianoPower/PianoPower.cpp",
       "old_sha256": "326c6078017dc377f68b40356b7f333772592d2ea8e2fccea60ce419343080f8",
-      "new_sha256": "1bf2ab0027f3d48a267ed363f3e698d7ff1a82cfab758898e49f53268b6c213a",
+      "new_sha256": "f2d1f719a5180dcfc336387dc7c311e5b9dee85b9376568c691f8f2973cc21cf",
       "source": "release/pr-16-20-31",
       "class": "A",
       "status": "committed"

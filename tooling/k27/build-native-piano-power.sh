@@ -27,7 +27,8 @@ tail -1 "$T/pon-history-fixture.txt"
 # MiPPS (ChargeMipps.h): the engine against a firmware + adapter model with TEST keys (RFC 4231, every command's timeout, the
 # resend, detach/VBUS/service loss, the ID search, fuzz), and its transport through the codec's auxiliary channel (PianoMca.h)
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$P/ChargeMipps.c" -o "$T/ChargeMipps.o"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/mipps_host.cpp" "$T/ChargeMipps.o" -o "$T/mipps_host"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$P/FatVolume.c" -o "$T/FatVolume.o"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/mipps_host.cpp" "$T/ChargeMipps.o" "$T/FatVolume.o" -o "$T/mipps_host"
 "$T/mipps_host" | tail -1 || { echo "Error: PianoPower MiPPS host tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/drivers/include" "$P/tests/mipps_mca_host.cpp" "$T/ChargeMipps.o" \
   "$T/PianoMca.o" -o "$T/mipps_mca_host"
@@ -118,7 +119,7 @@ if [ "${PIANO_POWER_MIPPS:-1}" != 0 ] && [ -f "$MIPPS_KEYS" ]; then
 else
   printf '#pragma once\n#define PIANO_POWER_MIPPS_FILE 0\n' > "$O/gen/PianoPowerMippsFile.h"
   rm -f "$D/out/firmware/PianoPower/mipps-keys.bin"
-  echo "PianoPower: no MiPPS key file ($(basename "$MIPPS_KEYS")): built without it (MiPPS off, 5 A pump budget)" >&2
+  echo "PianoPower: no build-time MiPPS key file ($(basename "$MIPPS_KEYS")): built unpinned (loads EFI/UniXNU/firmware/PianoPower/mipps-keys.bin from ESP at boot if present)" >&2
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P/PianoAdsp.cpp" "$P/PianoBattery.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/PianoMca.c" "$P/ChargePolicy.c" "$P/ChargePumpSession.c" "$P/PianoQrtr.c" "$P/PianoAdspFirmware.c" "$P/QcomSmem.c" "$P/QcomSmp2p.c" "$P/QcomGlink.c" "$P/QcomQmp.c" \

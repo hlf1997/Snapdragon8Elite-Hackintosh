@@ -1300,8 +1300,87 @@ void PianoPower::systemWillShutdown(IOOptionBits specifier)
   IOService::systemWillShutdown(specifier);
 }
 
-// MiPPS's key file (ChargeMipps.h): the private EFI/UniXNU/firmware/PianoPower/mipps-keys.bin, checked against the kext's PRIVATE pin
-// (size and SHA-256 taken at build time from private/charging/, never printed), parsed, and the loader's copy wiped. Thread context.
+#if !PIANO_POWER_MIPPS_FILE
+#include "ChargeMippsEsp.h"
+extern "C" {
+extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
+extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
+}
+#endif
+
+// MiPPS's key file (ChargeMipps.h):
+// - Private build (PIANO_POWER_MIPPS_FILE == 1): checked against the build-time private pin via <PianoFirmware.h>.
+// - Public release build (PIANO_POWER_MIPPS_FILE == 0): read-only fallback from the device's own ESP
+//   (EFI/UniXNU/firmware/PianoPower/mipps-keys.bin), self-verified via its PMIPKEY1 header and SHA-256 trailer.
+// In both paths the temporary buffer is wiped immediately after parsing. Thread context.
+#if !PIANO_POWER_MIPPS_FILE
+namespace {
+
+struct MippsEspPart {
+  uint32_t lun;
+  uint64_t first;
+  uint64_t cached;
+  uint8_t block[4096];
+};
+
+int mippsEspRead(void *context, uint64_t offset, void *to, size_t length)
+{
+  auto *p = static_cast<MippsEspPart *>(context);
+  auto *out = static_cast<uint8_t *>(to);
+  while (length) {
+    const uint64_t lba = offset / 4096;
+    const size_t within = size_t(offset % 4096);
+    if (!within && length >= 4096) {
+      const uint32_t n = length / 4096 > 256 ? 256 : uint32_t(length / 4096);
+      if (!native_ufs_part_read(p->lun, p->first + lba, n, out)) return -1;
+      out += size_t(n) * 4096;
+      offset += uint64_t(n) * 4096;
+      length -= size_t(n) * 4096;
+      continue;
+    }
+    if (p->cached != lba) {
+      p->cached = ~0ull;
+      if (!native_ufs_part_read(p->lun, p->first + lba, 1, p->block)) return -1;
+      p->cached = lba;
+    }
+    const size_t take = 4096 - within < length ? 4096 - within : length;
+    memcpy(out, p->block + within, take);
+    out += take;
+    offset += take;
+    length -= take;
+  }
+  return 0;
+}
+
+int mippsLoadFromEspUnpinned(uint32_t waitS, PianoMippsKeys *out, int *fatErr)
+{
+  if (fatErr) *fatErr = FatOk;
+  uint32_t lun = 0;
+  uint64_t first = 0, blocks = 0;
+  for (uint32_t waited = 0; !native_ufs_part_find("esp", &lun, &first, &blocks); ++waited) {
+    if (waited >= waitS) return PIANO_MIPPS_E_NOKEY;
+    IOSleep(1000);
+  }
+  auto *part = IOMallocType(MippsEspPart);
+  auto *vol = IOMallocType(FatVolume);
+  int rc = PIANO_MIPPS_E_IO;
+  if (part && vol) {
+    part->lun = lun;
+    part->first = first;
+    part->cached = ~0ull;
+    const int mountRc = fat_mount(vol, blocks * 4096, mippsEspRead, part);
+    if (fatErr) *fatErr = mountRc;
+    rc = (mountRc == FatOk) ? piano_mipps_load_from_fat(vol, out, fatErr) : PIANO_MIPPS_E_IO;
+    piano_mipps_wipe_bytes(part->block, sizeof part->block);
+  }
+  if (part) IOFreeType(part, MippsEspPart);
+  if (vol) IOFreeType(vol, FatVolume);
+  return rc;
+}
+
+} // namespace
+#endif
+
 void PianoPower::mippsLoadKeys()
 {
 #if PIANO_POWER_MIPPS_FILE
@@ -1323,7 +1402,17 @@ void PianoPower::mippsLoadKeys()
   }
   piano_fw_release(&fw);
 #else
-  strlcpy(gMippsText, "built without a key file (private/charging/mipps-keys.bin): MiPPS off, 5 A pump budget", sizeof gMippsText);
+  int fatErr = FatOk;
+  const int parsed = mippsLoadFromEspUnpinned(5, &gMippsKeys, &fatErr);
+  if (parsed == PIANO_MIPPS_OK) {
+    snprintf(gMippsText, sizeof gMippsText, "%u keys from the ESP (unpinned, self-verified SHA-256): MiPPS ready", gMippsKeys.count);
+  } else if (parsed == PIANO_MIPPS_E_NOKEY) {
+    strlcpy(gMippsText, "no key file on the ESP (EFI/UniXNU/firmware/PianoPower/mipps-keys.bin): MiPPS off, 5 A pump budget",
+            sizeof gMippsText);
+  } else {
+    snprintf(gMippsText, sizeof gMippsText, "key file PianoPower/mipps-keys.bin on ESP: %s (fat %d): MiPPS off, 5 A pump budget",
+             piano_mipps_error_name(parsed), fatErr);
+  }
 #endif
   note("MiPPS: %s", gMippsText);
   setProperty("PianoMipps", gMippsText);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // MiPPS engine (ChargeMipps.c) against a model of the charger firmware and a MiPPS adapter. TEST keys only: never the real ones.
 #include "ChargeMipps.h"
+#include "ChargeMippsEsp.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -357,10 +358,127 @@ static void test_fuzz()
     CHECK(verified >= 10, "fuzz: the known positive (verified runs) %d", verified);
 }
 
+static void test_esp_unpinned_loader()
+{
+    // Build a minimal valid FAT16 volume in memory (512 B sectors, 1 sector/cluster) containing
+    // EFI/UniXNU/firmware/PianoPower/mipps-keys.bin using short + LFN directory entries.
+    constexpr uint32_t kSec = 512, kReserved = 1, kFatSecs = 17, kRootSecs = 1, kTotalSecs = 1 + 17 + 1 + 4096;
+    auto build_fat16 = [&](const std::vector<uint8_t> *payload, bool as_dir) {
+        std::vector<uint8_t> img(kTotalSecs * kSec, 0);
+        auto w16 = [&](size_t o, uint16_t v) { img[o] = v & 0xff; img[o + 1] = v >> 8; };
+        auto w32 = [&](size_t o, uint32_t v) { for (int i = 0; i < 4; ++i) img[o + i] = (v >> (8 * i)) & 0xff; };
+        img[0] = 0xeb; img[1] = 0x3c; img[2] = 0x90;
+        w16(11, kSec); img[13] = 1; w16(14, kReserved); img[16] = 1;
+        w16(17, kRootSecs * 16); w16(19, kTotalSecs); img[21] = 0xf8; w16(22, kFatSecs);
+        img[510] = 0x55; img[511] = 0xaa;
+        const size_t fatOff = kReserved * kSec;
+        const size_t rootOff = (kReserved + kFatSecs) * kSec;
+        const size_t dataOff = rootOff + kRootSecs * kSec;
+        auto setFat = [&](uint16_t cl, uint16_t val) { w16(fatOff + cl * 2, val); };
+        auto clOff = [&](uint16_t cl) -> size_t { return dataOff + size_t(cl - 2) * kSec; };
+        setFat(0, 0xfff8); setFat(1, 0xffff);
+        auto putEntry = [&](size_t dirOff, size_t idx, const char name11[11], uint8_t attr, uint16_t cl, uint32_t sz) {
+            size_t o = dirOff + idx * 32;
+            std::memcpy(&img[o], name11, 11);
+            img[o + 11] = attr;
+            w16(o + 26, cl);
+            w32(o + 28, sz);
+        };
+        auto putLfn = [&](size_t dirOff, size_t idx, const char *lfn, const char short11[11], uint8_t attr, uint16_t cl, uint32_t sz) {
+            uint8_t sum = 0;
+            for (int i = 0; i < 11; ++i) sum = uint8_t(((sum & 1) ? 0x80 : 0) + (sum >> 1) + uint8_t(short11[i]));
+            size_t n = std::strlen(lfn);
+            size_t slots = (n + 12) / 13;
+            for (size_t s = 0; s < slots; ++s) {
+                size_t seq = slots - s;
+                size_t o = dirOff + (idx + s) * 32;
+                img[o] = uint8_t(seq | (s == 0 ? 0x40 : 0));
+                img[o + 11] = 0x0f; img[o + 13] = sum;
+                const int offs[13] = {1,3,5,7,9,14,16,18,20,22,24,28,30};
+                for (int k = 0; k < 13; ++k) {
+                    size_t ci = (seq - 1) * 13 + size_t(k);
+                    uint16_t ch = ci < n ? uint16_t(uint8_t(lfn[ci])) : (ci == n ? 0x0000 : 0xffff);
+                    w16(o + size_t(offs[k]), ch);
+                }
+            }
+            putEntry(dirOff, idx + slots, short11, attr, cl, sz);
+        };
+        // Cluster 2: EFI, 3: UniXNU, 4: firmware, 5: PianoPower, 6..: mipps-keys.bin
+        setFat(2, 0xffff); setFat(3, 0xffff); setFat(4, 0xffff); setFat(5, 0xffff);
+        putEntry(rootOff, 0, "EFI        ", 0x10, 2, 0);
+        putEntry(clOff(2), 0, "UNIXNU     ", 0x10, 3, 0);
+        putEntry(clOff(3), 0, "FIRMWARE   ", 0x10, 4, 0);
+        putLfn(clOff(4), 0, "PianoPower", "PIANOP~1   ", 0x10, 5, 0);
+        if (payload) {
+            uint16_t startCl = 6;
+            size_t clusters = (payload->size() + kSec - 1) / kSec;
+            if (clusters == 0) clusters = 1;
+            for (size_t i = 0; i < clusters; ++i) {
+                uint16_t c = uint16_t(startCl + i);
+                setFat(c, (i + 1 < clusters) ? uint16_t(c + 1) : 0xffff);
+                size_t off = i * kSec;
+                size_t take = off < payload->size() ? std::min<size_t>(kSec, payload->size() - off) : 0;
+                if (take) std::memcpy(&img[clOff(c)], payload->data() + off, take);
+            }
+            putLfn(clOff(5), 0, "mipps-keys.bin", "MIPPS-~1BIN", as_dir ? 0x10 : 0x20, startCl,
+                   as_dir ? 0u : uint32_t(payload->size()));
+        }
+        return img;
+    };
+    auto rdImg = [](void *ctx, uint64_t off, void *to, size_t len) -> int {
+        auto *v = static_cast<const std::vector<uint8_t> *>(ctx);
+        if (off > v->size() || len > v->size() - off) return -1;
+        std::memcpy(to, v->data() + off, len);
+        return 0;
+    };
+
+    // 1. Missing key file -> PIANO_MIPPS_E_NOKEY
+    {
+        auto img = build_fat16(nullptr, false);
+        FatVolume vol{}; CHECK(fat_mount(&vol, img.size(), rdImg, &img) == FatOk, "esp mount missing");
+        PianoMippsKeys out{}; int fatErr = 0;
+        CHECK(piano_mipps_load_from_fat(&vol, &out, &fatErr) == PIANO_MIPPS_E_NOKEY && out.count == 0, "esp missing");
+    }
+    // 2. Valid key file -> PIANO_MIPPS_OK with all 3 keys loaded
+    {
+        auto good = key_file(test_keys(0));
+        auto img = build_fat16(&good, false);
+        FatVolume vol{}; CHECK(fat_mount(&vol, img.size(), rdImg, &img) == FatOk, "esp mount good");
+        PianoMippsKeys out{}; int fatErr = 0;
+        CHECK(piano_mipps_load_from_fat(&vol, &out, &fatErr) == PIANO_MIPPS_OK && out.count == 3, "esp good");
+        piano_mipps_keys_wipe(&out);
+    }
+    // 3. Corrupted SHA-256 trailer -> PIANO_MIPPS_E_FORMAT
+    {
+        auto bad = key_file(test_keys(0)); bad[24] ^= 0xff;
+        auto img = build_fat16(&bad, false);
+        FatVolume vol{}; CHECK(fat_mount(&vol, img.size(), rdImg, &img) == FatOk, "esp mount bad sha");
+        PianoMippsKeys out{}; int fatErr = 0;
+        CHECK(piano_mipps_load_from_fat(&vol, &out, &fatErr) == PIANO_MIPPS_E_FORMAT && out.count == 0, "esp bad sha");
+    }
+    // 4. Oversized file (> PIANO_MIPPS_KEY_FILE_MAX_BYTES) -> PIANO_MIPPS_E_FORMAT
+    {
+        std::vector<uint8_t> big(PIANO_MIPPS_KEY_FILE_MAX_BYTES + 16, 0x41);
+        auto img = build_fat16(&big, false);
+        FatVolume vol{}; CHECK(fat_mount(&vol, img.size(), rdImg, &img) == FatOk, "esp mount big");
+        PianoMippsKeys out{}; int fatErr = 0;
+        CHECK(piano_mipps_load_from_fat(&vol, &out, &fatErr) == PIANO_MIPPS_E_FORMAT && out.count == 0, "esp oversized");
+    }
+    // 5. Directory instead of file -> PIANO_MIPPS_E_FORMAT
+    {
+        std::vector<uint8_t> empty(16, 0);
+        auto img = build_fat16(&empty, true);
+        FatVolume vol{}; CHECK(fat_mount(&vol, img.size(), rdImg, &img) == FatOk, "esp mount dir");
+        PianoMippsKeys out{}; int fatErr = 0;
+        CHECK(piano_mipps_load_from_fat(&vol, &out, &fatErr) == PIANO_MIPPS_E_FORMAT && out.count == 0, "esp dir");
+    }
+}
+
 int main()
 {
     test_vectors();
     test_keys_file();
+    test_esp_unpinned_loader();
     test_verified();
     test_search();
     test_wrong();

@@ -18,9 +18,11 @@
  *     acknowledged no voltage may be asked (piano_mipps_cleanup_pending).
  *   - Verified: the pump's source budget is 6000 mA; else (no key, not eligible, failed) 5000 mA, standard PD/PPS.
  *
- * The key material (seeds and keys) is NEVER in this repository: the private file EFI/UniXNU/firmware/PianoPower/mipps-keys.bin
- * (format below) is pinned at build time from private/charging/ (tooling/k27/build-native-piano-power.sh), read at boot through
- * <PianoFirmware.h>, checked against its private pin, and kept in kernel memory only. No key file: MiPPS is off, logged.
+ * The key material (seeds and keys) is NEVER in this repository: EFI/UniXNU/firmware/PianoPower/mipps-keys.bin
+ * (format below) may be pinned at build time via PIANO_POWER_MIPPS_KEYS (tooling/k27/build-native-piano-power.sh) and checked
+ * against its build-time pin through <PianoFirmware.h>, OR on public unpinned builds (PIANO_POWER_MIPPS_FILE == 0) loaded read-only
+ * at boot directly from the device's own ESP (EFI/UniXNU/firmware/PianoPower/mipps-keys.bin) and self-verified via its PMIPKEY1
+ * header and built-in SHA-256 trailer (ChargeMippsEsp.h). Kept in kernel memory only; no key file: MiPPS is off, logged.
  *
  * The engine is pure C, no I/O and no clock of its own: the caller sends each request piano_mipps_next gives, hands back its result
  * with piano_mipps_reply, and calls piano_mipps_next again at or after the time it asks for. Host tests: tests/mipps_host.cpp. */
@@ -54,6 +56,7 @@ extern "C" {
  * SHA-256 of everything before it. Parsed by piano_mipps_keys_parse; the bytes are wiped by piano_mipps_keys_wipe. */
 #define PIANO_MIPPS_KEYS_MAX 16u
 #define PIANO_MIPPS_KEY_FILE "PianoPower/mipps-keys.bin"
+#define PIANO_MIPPS_KEY_FILE_MAX_BYTES (16u + 48u * PIANO_MIPPS_KEYS_MAX + 32u)
 typedef struct {
     uint8_t seed[16];
     uint8_t key[32];
