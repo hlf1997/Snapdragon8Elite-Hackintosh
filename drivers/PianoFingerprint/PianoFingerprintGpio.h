@@ -18,6 +18,49 @@ constexpr uint32_t kOutputEnable = 1u << 9, kOutputHigh = 1u << 1;
 constexpr uint32_t kGpioConfigMask = 0x3ff, kPullDown = 1;
 constexpr uint32_t kSupplyMillivolts = 3200, kSupplyMode = 3;
 
+// SM8750 PDC v3.2 direct wake route for TLMM GPIO 85 (Linux pinctrl-sm8750.c {85, 124},
+// sm8750.dtsi qcom,pdc-ranges <98 609 32> -> SPI 635 -> GIC INTID 667).
+constexpr unsigned kIrqPdcPin = 124u;
+constexpr int kIrqPdcSpi = pianoirq::pdcSpi(kIrqPdcPin);
+constexpr uint32_t kIrqPdcIntid = pianoirq::intid(uint32_t(kIrqPdcSpi));
+static_assert(kIrqPdcSpi == 635 && kIrqPdcIntid == 667u);
+constexpr uint32_t kPdcSize = 0x10000u;
+constexpr uint32_t kPdcVersionReg = 0x1000u;
+constexpr uint32_t kPdcMinVersion = 0x00030200u;
+constexpr uint32_t kPdcIrqCfgOff = pianoirq::pdcIrqCfg(kIrqPdcPin);
+static_assert(kPdcIrqCfgOff == 0x300u);
+constexpr uint32_t kPdcTypeMask = 0x7u;
+constexpr uint32_t kPdcEdgeRising = 6u;
+constexpr uint32_t kPdcIrqEnable = 1u << 3;
+constexpr uint32_t kPdcGpioMask = 1u << 4;
+constexpr uint32_t kPdcGpioSts = 1u << 5;
+constexpr uint64_t kPdcSpiCfgPagePa = 0x16440000ULL;
+constexpr uint32_t kPdcSpiCfgPageOff = 0xF0u;
+constexpr uint32_t kPdcSpiCfgWordOff = kPdcSpiCfgPageOff + (uint32_t(kIrqPdcSpi) / 32u) * 4u;
+constexpr uint32_t kPdcSpiCfgBit = 1u << (uint32_t(kIrqPdcSpi) % 32u);
+static_assert(kPdcSpiCfgWordOff == 0x13cu && kPdcSpiCfgBit == (1u << 27));
+
+inline uint32_t pdcIrqCfgArm(uint32_t cur) {
+    uint32_t v = (cur & ~kPdcTypeMask) | kPdcEdgeRising | kPdcIrqEnable;
+    return v & ~(kPdcGpioMask | kPdcGpioSts);
+}
+
+inline uint32_t pdcIrqCfgDisarm(uint32_t cur) {
+    return (cur & ~kPdcIrqEnable) | kPdcGpioMask;
+}
+
+inline uint32_t tlmmWakeArm(uint32_t cur) {
+    // Keep TLMM summary IRQ disabled (bit 0 = 0); route GPIO 85 directly to PDC
+    // via WAKEUP_ENABLE (bit 7) when WAKEUP_PRESENT (bit 6) is supported.
+    uint32_t v = intrCfg(cur, Trigger::rising, false);
+    if (v & kCfgWakeupPresent) v |= kCfgWakeupEnable;
+    return v;
+}
+
+inline uint32_t tlmmWakeDisarm(uint32_t cur) {
+    return cur & ~(kCfgWakeupEnable | kCfgEnable);
+}
+
 inline bool bootSeparator(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
 inline unsigned fingerprintBootMode(const char *args) {

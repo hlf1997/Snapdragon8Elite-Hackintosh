@@ -12,7 +12,8 @@ static const struct { const char *name; FpAction action; int operands; uint32_t 
     {"list", FP_LIST, 0, 0}, {"delete", FP_DELETE, 1, 0}, {"delete-all", FP_DELETE_ALL, 0, 0},
     {"rename", FP_RENAME, 2, 0}, {"cancel", FP_CANCEL, 0, 0},
     {"sudo-on", FP_SUDO_SET, 0, 1}, {"sudo-off", FP_SUDO_SET, 0, 0},
-    {"lock-on", FP_LOCK_SET, 0, 1}, {"lock-off", FP_LOCK_SET, 0, 0}
+    {"lock-on", FP_LOCK_SET, 0, 1}, {"lock-off", FP_LOCK_SET, 0, 0},
+    {"screen-off-on", FP_SCREEN_OFF_SET, 0, 1}, {"screen-off-off", FP_SCREEN_OFF_SET, 0, 0}
 };
 static void event(const FpReply *reply, void *unused) {
     (void)unused;
@@ -52,7 +53,7 @@ int main(int argc, char **argv) {
         break;
     }
     if (!req.action) {
-        fprintf(stderr, "usage: piano-fp-cli {daemon-ping|status|init|probe-irq|enroll [name]|verify|list|delete fid|delete-all|rename fid name|cancel|sudo-on|sudo-off|lock-on|lock-off|lock-screen}\n");
+        fprintf(stderr, "usage: piano-fp-cli {daemon-ping|status|init|probe-irq|enroll [name]|verify|list|delete fid|delete-all|rename fid name|cancel|sudo-on|sudo-off|lock-on|lock-off|screen-off-on|screen-off-off|lock-screen}\n");
         return 2;
     }
     if ((req.action == FP_DELETE || req.action == FP_RENAME) && !parse_id(argv[2], &req.fid)) {
@@ -82,7 +83,7 @@ int main(int argc, char **argv) {
         printf("%s %u:%u %s\n", req.action == FP_VERIFY ? "Matched" : "Enrolled", reply.gid, reply.fid, reply.name);
     else if (req.action == FP_LIST && reply.value)
         fprintf(stderr, "%u on-sensor template(s) do not belong to the configured account.\n", reply.value);
-    else if (req.action == FP_SUDO_SET || req.action == FP_LOCK_SET)
+    else if (req.action == FP_SUDO_SET || req.action == FP_LOCK_SET || req.action == FP_SCREEN_OFF_SET)
         printf("Policy updated (flags=0x%x).\n", reply.flags);
     return 0;
 }

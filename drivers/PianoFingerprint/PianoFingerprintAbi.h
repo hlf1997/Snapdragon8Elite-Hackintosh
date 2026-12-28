@@ -26,6 +26,7 @@ enum PianoFpSelector {
     PianoFpLoadTa,
     PianoFpSendRequest,
     PianoFpConfigureStorage,
+    PianoFpSetSleepWake,
     PianoFpSelectorCount
 };
 
@@ -35,7 +36,9 @@ enum PianoFpState {
     PianoFpQteeReady = 1u << 2,
     PianoFpControllerReady = 1u << 3,
     PianoFpTransportFaulted = 1u << 4,
-    PianoFpPollingIrq = 1u << 5
+    PianoFpPollingIrq = 1u << 5,
+    PianoFpSleepWakeEnabled = 1u << 6,
+    PianoFpPdcWakeReady = 1u << 7
 };
 
 enum PianoFpListener {
@@ -63,8 +66,16 @@ typedef struct PianoFpInfo {
     int32_t lastScm, lastQtee;
     uint32_t callbackCount, lastStorageError;
     int32_t lastPowerError;
-    uint32_t reserved;
+    uint32_t sleepWakeCount;
 } PianoFpInfo;
+
+typedef struct PianoFpSleepWakeRequest { uint32_t enabled, reserved; } PianoFpSleepWakeRequest;
+
+enum PianoFpSleepWakeAction {
+    PianoFpSleepWakeDisable = 0,
+    PianoFpSleepWakeEnable = 1,
+    PianoFpSleepWakeTrigger = 2
+};
 
 // Reset and rearm return PianoFpIrqStatus. Rearm has no input. Wait with
 // timeoutMs=0 polls. Timeouts return a status with PianoFpIrqTimedOut set.

@@ -411,8 +411,9 @@ GfResult gf_enroll(GfEngine *e, unsigned timeout, GfContinue go, GfProgress prog
     }
     return finish_operation(e, r);
 }
-GfResult gf_verify(GfEngine *e, unsigned timeout, uint64_t challenge, GfContinue go,
-                   GfProgress progress, void *ctx, GfFinger *id) {
+GfResult gf_verify_sleepable(GfEngine *e, unsigned timeout, uint64_t challenge, GfContinue go,
+                             GfProgress progress, void *ctx, GfFinger *id, bool *kept_armed) {
+    if (kept_armed) *kept_armed = false;
     if (!e->ready) return GF_STALE;
     if (go && !go(ctx)) return GF_CANCELLED;
     GfResult r = gf_cancel(e);
@@ -425,6 +426,39 @@ GfResult gf_verify(GfEngine *e, unsigned timeout, uint64_t challenge, GfContinue
     r = command(e, AUTH, auth, sizeof(auth));
     if (r == GF_OK) r = capture(e, false, challenge, timeout, go, progress, ctx, id);
     // Avoid retaining a hardware authentication token in daemon memory.
+    volatile uint8_t *p = e->irq_payload + 0x2ac;
+    for (unsigned i = 0; i < 0x45; ++i) p[i] = 0;
+    // kIOReturnNotReady (0xe00002d8) while waiting on IRQ means the kext entered sleep
+    // (powerTransition_/!systemOn_) with AUTH already armed in hardware: leave it armed.
+    if (kept_armed && r == GF_IO && e->last_io == (int32_t)0xe00002d8u && e->active) {
+        e->ready = true;
+        *kept_armed = true;
+        return GF_IO;
+    }
+    return finish_operation(e, r);
+}
+GfResult gf_verify(GfEngine *e, unsigned timeout, uint64_t challenge, GfContinue go,
+                   GfProgress progress, void *ctx, GfFinger *id) {
+    return gf_verify_sleepable(e, timeout, challenge, go, progress, ctx, id, NULL);
+}
+GfResult gf_arm_sleep_auth(GfEngine *e, uint64_t challenge) {
+    if (!e->ready) return GF_STALE;
+    GfResult r = gf_cancel(e);
+    if (r == GF_OK) r = rearm(e);
+    if (r != GF_OK) return r;
+    uint8_t auth[0x80] = {0};
+    put64(auth + 0x70, challenge);
+    put32(auth + 0x78, UINT32_MAX);
+    e->active = true;
+    r = command(e, AUTH, auth, sizeof(auth));
+    if (r != GF_OK) e->active = false;
+    return r;
+}
+GfResult gf_verify_armed(GfEngine *e, unsigned timeout, uint64_t challenge, GfContinue go,
+                         GfProgress progress, void *ctx, GfFinger *id) {
+    if (!e->ready || !e->active) return GF_STALE;
+    if (go && !go(ctx)) return GF_CANCELLED;
+    GfResult r = capture(e, false, challenge, timeout, go, progress, ctx, id);
     volatile uint8_t *p = e->irq_payload + 0x2ac;
     for (unsigned i = 0; i < 0x45; ++i) p[i] = 0;
     return finish_operation(e, r);

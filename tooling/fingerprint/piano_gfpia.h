@@ -58,6 +58,9 @@ GfResult gf_delete(GfEngine *, GfFinger);
 GfResult gf_delete_all(GfEngine *);
 GfResult gf_enroll(GfEngine *, unsigned, GfContinue, GfProgress, void *, GfFinger *);
 GfResult gf_verify(GfEngine *, unsigned, uint64_t, GfContinue, GfProgress, void *, GfFinger *);
+GfResult gf_verify_sleepable(GfEngine *, unsigned, uint64_t, GfContinue, GfProgress, void *, GfFinger *, bool *kept_armed);
+GfResult gf_arm_sleep_auth(GfEngine *, uint64_t);
+GfResult gf_verify_armed(GfEngine *, unsigned, uint64_t, GfContinue, GfProgress, void *, GfFinger *);
 
 #ifdef __cplusplus
 }

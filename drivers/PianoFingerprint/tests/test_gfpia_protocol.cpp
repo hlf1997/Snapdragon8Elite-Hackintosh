@@ -31,6 +31,7 @@ struct Fixture {
     uint64_t clock = 0;
     bool asset_needed = true, controller = false, bad_chip = false, corrupt_model = false;
     bool cancel_on_progress = false, proceed = true, check_continued_payload = false;
+    bool wait_not_ready = false;
     uint32_t fid = 42;
     std::array<uint32_t, 10> templates{};
 
@@ -191,6 +192,10 @@ struct Fixture {
                 *static_cast<PianoFpIrqStatus *>(out) = {f.count, f.held_level, PianoFpIrqArmed, f.generation};
                 break;
             case PianoFpIrqWait: {
+                if (f.wait_not_ready) {
+                    f.wait_not_ready = false;
+                    return (int32_t)0xe00002d8u; // kIOReturnNotReady (kext entered sleep)
+                }
                 const auto &req = *static_cast<const PianoFpIrqWaitRequest *>(input);
                 assert(req.lastCount == f.count && req.timeoutMs <= PIANO_FP_IRQ_WAIT_MAX_MS);
                 Wait item{f.count, f.held_level, PianoFpIrqTimedOut | PianoFpIrqArmed};
@@ -345,6 +350,30 @@ static void irq_bounds() {
     PianoFpIrqStatus irq;
     assert(gf_probe_irq(&probe.engine, 1000, &irq) == GF_OK && (irq.flags & PianoFpIrqChanged));
     assert(probe.engine.irq.flags & PianoFpIrqArmed);
+
+    // Sleep-wake handoff: arm AUTH before suspend without cancelling, then consume the wake edge via gf_verify_armed.
+    Fixture wake;
+    wake.init();
+    assert(gf_arm_sleep_auth(&wake.engine, 0x1122334455667788ULL) == GF_OK);
+    assert(wake.engine.active && wake.commands.back() == 1010);
+    wake.edge();
+    wake.rounds = {{0x80, 1, 7, 0, 0, 42, 0x1122334455667788ULL}};
+    GfFinger matched{};
+    assert(gf_verify_armed(&wake.engine, 2000, 0x1122334455667788ULL, nullptr, nullptr, nullptr, &matched) == GF_OK);
+    assert(matched.gid == GF_GROUP && matched.fid == 42 && !wake.engine.active && wake.commands.back() == 1009);
+
+    // Zero-cancel sleepable verify: kIOReturnNotReady during irq_wait preserves AUTH in hardware.
+    Fixture sleepable;
+    sleepable.init();
+    sleepable.wait_not_ready = true;
+    bool kept_armed = false;
+    assert(gf_verify_sleepable(&sleepable.engine, 2000, 0x2233445566778899ULL,
+                               nullptr, nullptr, nullptr, &matched, &kept_armed) == GF_IO);
+    assert(kept_armed && sleepable.engine.ready && sleepable.engine.active && sleepable.commands.back() == 1010);
+    sleepable.edge();
+    sleepable.rounds = {{0x80, 1, 7, 0, 0, 42, 0x2233445566778899ULL}};
+    assert(gf_verify_armed(&sleepable.engine, 2000, 0x2233445566778899ULL, nullptr, nullptr, nullptr, &matched) == GF_OK);
+    assert(matched.gid == GF_GROUP && matched.fid == 42 && !sleepable.engine.active && sleepable.commands.back() == 1009);
 }
 
 int main() {

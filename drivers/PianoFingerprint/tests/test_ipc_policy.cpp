@@ -14,7 +14,7 @@ static constexpr uid_t root = 0;
 static void permissions() {
     FpRequest req{};
     req.version = FP_VERSION;
-    for (unsigned action = FP_PING; action <= FP_LOCK_VERIFY; ++action) {
+    for (unsigned action = FP_PING; action <= FP_SCREEN_OFF_SET; ++action) {
         req.action = action;
         bool privileged = action == FP_SUDO_CHECK || action == FP_SUDO_VERIFY || action == FP_LOCK_VERIFY;
         req.uid = privileged ? owner : 0;
@@ -57,7 +57,8 @@ static void peer_policy() {
     assert(!fp_peer_policy_allows(FP_LOCK_EVENT, false, false, true));
 
     // Management and interactive verify require an unlocked local GUI session.
-    for (FpAction act : {FP_ENROLL, FP_VERIFY, FP_DELETE, FP_DELETE_ALL, FP_RENAME, FP_SUDO_SET, FP_LOCK_SET}) {
+    for (FpAction act : {FP_ENROLL, FP_VERIFY, FP_DELETE, FP_DELETE_ALL, FP_RENAME,
+                         FP_SUDO_SET, FP_LOCK_SET, FP_SCREEN_OFF_SET}) {
         assert(fp_peer_policy_allows(act, true, false, false));
         assert(!fp_peer_policy_allows(act, false, false, false));
         assert(!fp_peer_policy_allows(act, true, false, true));
@@ -125,6 +126,8 @@ static void metadata() {
     db = {};
     db.version = 1;
     db.owner = owner;
+    db.flags = FP_LOCK_REQUESTED | FP_SCREEN_OFF_UNLOCK;
+    assert(fp_db_valid(&db, owner));
     db.flags = FP_LOCK_READY;
     assert(!fp_db_valid(&db, owner));
 }

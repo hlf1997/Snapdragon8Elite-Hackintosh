@@ -2,11 +2,15 @@
 #include "PianoFingerprint.h"
 
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <PianoPowerContract.h>
 #include "../PianoPower/QcomRpmh.h"
 
 extern "C" {
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                           uint32_t *readback, uint64_t *router);
+IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
 }
 
 OSDefineMetaClassAndStructors(PianoFingerprint, IOService)
@@ -156,6 +160,7 @@ bool PianoFingerprint::start(IOService *provider) {
     if (!sessionLock_ || !pinsLock_ || !powerCall_ || !resetMap_ || !irqMap_) return false;
 
     io_ = {uintptr_t(resetMap_->getVirtualAddress()), uintptr_t(irqMap_->getVirtualAddress())};
+    initPdcWake();
     qtee_.setVerbose(mode_ == 2);
     // Reserve the 12 MiB contiguous TA staging buffer early at boot while RAM is unfragmented,
     // preventing late-boot -ENOMEM (-12) failures when loading the 11.7 MiB gfpia.mdt image.
@@ -172,6 +177,13 @@ bool PianoFingerprint::start(IOService *provider) {
     setProperty("PianoFingerprintSensor", "Goodix gf3656zs1");
     setProperty("PianoFingerprintRail", "vreg_l9b_3p3");
     setProperty("PianoFingerprintIrqMode", "TLMM raw latch poll");
+    setProperty("PianoFingerprintPdcWakeReady", pdcAttached_);
+    if (pdcAttached_) {
+        // Arm/disarm PDC pin 124 inside IOCPU Quiesce/Active (interrupts disabled, CPUs frozen)
+        // so PDC-enable sync edges never fire prematurely before s2idle begins.
+        setProperty("IOPlatformQuiesceAction", 95000u, 32);
+        setProperty("IOPlatformActiveAction", 95000u, 32);
+    }
     {
         Lock lock(sessionLock_);
         publishStatus();
@@ -185,6 +197,8 @@ void PianoFingerprint::stop(IOService *provider) {
         Lock lock(sessionLock_);
         Lock pins(pinsLock_);
         stopping_ = true;
+        sleepWakeEnabled_ = false;
+        disarmPdcWakeLocked();
         parkSensor();
     }
     if (pmJoined_) {
@@ -204,6 +218,9 @@ void PianoFingerprint::free() {
     qtee_.shutdown();
     qtee_.releasePreallocatedTaBuffer();
     if (powerCall_) thread_call_free(powerCall_);
+    if (gicdMap_) gicdMap_->release();
+    if (pdcSpiCfgMap_) pdcSpiCfgMap_->release();
+    if (pdcMap_) pdcMap_->release();
     if (resetMap_) resetMap_->release();
     if (irqMap_) irqMap_->release();
     if (sessionLock_) IOLockFree(sessionLock_);
@@ -259,16 +276,198 @@ void PianoFingerprint::parkSensor() {
     IOLockWakeup(pinsLock_, &pins_, false);
 }
 
+void PianoFingerprint::pdcWakeIsr(void *context) {
+    auto *self = static_cast<PianoFingerprint *>(context);
+    (void)armcpu_spi_mask(kIrqPdcIntid, true);
+    if (self->pdcVa_) {
+        const uint32_t cur = pianoirq::rd32(self->pdcVa_ + kPdcIrqCfgOff);
+        pianoirq::wr32(self->pdcVa_ + kPdcIrqCfgOff, pdcIrqCfgDisarm(cur));
+        pianoirq::dsb();
+    }
+    if (self->io_.irq) {
+        const uint32_t cfg = pianoirq::rd32(self->io_.irq + kIntrCfg);
+        pianoirq::wr32(self->io_.irq + kIntrCfg, tlmmWakeDisarm(cfg));
+        pianoirq::wr32(self->io_.irq + kIntrStatus, 0u);
+        pianoirq::dsb();
+    }
+    __atomic_store_n(&self->pdcWakeFired_, true, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&self->sleepWakeCount_, 1u, __ATOMIC_ACQ_REL);
+}
+
+void PianoFingerprint::initPdcWake() {
+    pdcMap_ = mapDevice(pianoirq::kPdc, kPdcSize);
+    pdcSpiCfgMap_ = mapDevice(kPdcSpiCfgPagePa, 0x1000u);
+    gicdMap_ = mapDevice(pianoirq::kGicd, pianoirq::kGicdBytes);
+    if (!pdcMap_ || !pdcSpiCfgMap_) return;
+    pdcVa_ = uintptr_t(pdcMap_->getVirtualAddress());
+    pdcSpiCfgVa_ = uintptr_t(pdcSpiCfgMap_->getVirtualAddress());
+    if (gicdMap_) gicdVa_ = uintptr_t(gicdMap_->getVirtualAddress());
+    const uint32_t ver = pianoirq::rd32(pdcVa_ + kPdcVersionReg);
+    pdcDiag_.ver = ver;
+    if (ver == 0xffffffffu || ver < kPdcMinVersion) return;
+    // Ensure PDC pin 124 is disarmed before attaching its GIC SPI.
+    const uint32_t cur = pianoirq::rd32(pdcVa_ + kPdcIrqCfgOff);
+    pdcDiag_.pdcInit = cur;
+    pdcDiag_.spiInit = pianoirq::rd32(pdcSpiCfgVa_ + kPdcSpiCfgWordOff);
+    pdcDiag_.tlmmInit = io_.readIrq(kIntrCfg);
+    pianoirq::wr32(pdcVa_ + kPdcIrqCfgOff, pdcIrqCfgDisarm(cur));
+    pianoirq::dsb();
+    if (armcpu_spi_attach(kIrqPdcIntid, true, pdcWakeIsr, this, nullptr, nullptr) == kIOReturnSuccess) {
+        (void)armcpu_spi_mask(kIrqPdcIntid, true);
+        pdcAttached_ = true;
+    }
+}
+
+void PianoFingerprint::armPdcWakeLocked() {
+    if (!pdcAttached_ || !pdcVa_ || !pdcSpiCfgVa_) return;
+    __atomic_store_n(&pdcWakeFired_, false, __ATOMIC_RELEASE);
+    const uint32_t io0 = io_.readIrq(kIo) & 1u;
+    const uint32_t sts0 = io_.readIrq(kIntrStatus) & 1u;
+    pdcDiag_.armIo = io0;
+    pdcDiag_.armSts = sts0;
+    const uint32_t cfg = io_.readIrq(kIntrCfg);
+    io_.writeIrq(kIntrCfg, tlmmWakeArm(cfg));
+    io_.writeIrq(kIntrStatus, 0u);
+    const uint32_t pcfg = pianoirq::rd32(pdcVa_ + kPdcIrqCfgOff);
+    pianoirq::wr32(pdcVa_ + kPdcIrqCfgOff, pdcIrqCfgArm(pcfg));
+    const uint32_t spiCfg = pianoirq::rd32(pdcSpiCfgVa_ + kPdcSpiCfgWordOff);
+    pianoirq::wr32(pdcSpiCfgVa_ + kPdcSpiCfgWordOff, spiCfg & ~kPdcSpiCfgBit);
+    pianoirq::dsb();
+    // Wait for PDC-to-GIC clock-domain synchronizer (19.2 MHz AOSS -> GICD) so any
+    // enable-transition glitch finishes propagating, then flush TLMM/GICD latches.
+    IODelay(150);
+    io_.writeIrq(kIntrStatus, 0u);
+    pdcDiag_.armTlmm = io_.readIrq(kIntrCfg);
+    pdcDiag_.armPdc = pianoirq::rd32(pdcVa_ + kPdcIrqCfgOff);
+    pdcDiag_.armSpi = pianoirq::rd32(pdcSpiCfgVa_ + kPdcSpiCfgWordOff);
+    constexpr uint32_t kGicdIspendr = 0x200u + 4u * (kIrqPdcIntid / 32u);
+    constexpr uint32_t kGicdIcpendr = 0x280u + 4u * (kIrqPdcIntid / 32u);
+    const uint32_t gbit = pianoirq::gicdBit(kIrqPdcIntid);
+    if (gicdVa_) {
+        pdcDiag_.armGicdPre = (pianoirq::rd32(gicdVa_ + kGicdIspendr) & gbit) ? 1u : 0u;
+        if (io0 == 0u) {
+            pianoirq::wr32(gicdVa_ + kGicdIcpendr, gbit);
+            pianoirq::dsb();
+            IODelay(20);
+            pianoirq::wr32(gicdVa_ + kGicdIcpendr, gbit);
+            pianoirq::dsb();
+        } else {
+            // Finger is already touching sensor right as Quiesce runs: assert pending so s2idle exits immediately.
+            pianoirq::wr32(gicdVa_ + kGicdIspendr, gbit);
+            pianoirq::dsb();
+        }
+        pdcDiag_.armGicdPost = (pianoirq::rd32(gicdVa_ + kGicdIspendr) & gbit) ? 1u : 0u;
+    }
+    if (armcpu_spi_mask(kIrqPdcIntid, false) == kIOReturnSuccess) {
+        pdcWakeArmed_ = true;
+    } else {
+        pianoirq::wr32(pdcVa_ + kPdcIrqCfgOff, pdcIrqCfgDisarm(pcfg));
+        io_.writeIrq(kIntrCfg, tlmmWakeDisarm(cfg));
+        io_.writeIrq(kIntrStatus, 0u);
+        pianoirq::dsb();
+        pdcWakeArmed_ = false;
+    }
+}
+
+void PianoFingerprint::disarmPdcWakeLocked() {
+    if (pdcAttached_) {
+        (void)armcpu_spi_mask(kIrqPdcIntid, true);
+        if (pdcVa_) {
+            const uint32_t pcfg = pianoirq::rd32(pdcVa_ + kPdcIrqCfgOff);
+            pianoirq::wr32(pdcVa_ + kPdcIrqCfgOff, pdcIrqCfgDisarm(pcfg));
+            pianoirq::dsb();
+        }
+        if (gicdVa_) {
+            constexpr uint32_t kGicdIcpendr = 0x280u + 4u * (kIrqPdcIntid / 32u);
+            pianoirq::wr32(gicdVa_ + kGicdIcpendr, pianoirq::gicdBit(kIrqPdcIntid));
+            pianoirq::dsb();
+        }
+    }
+    if (pdcWakeArmed_ && io_.irq) {
+        io_.writeIrq(kIntrCfg, tlmmWakeDisarm(io_.readIrq(kIntrCfg)));
+        io_.writeIrq(kIntrStatus, 0u);
+    }
+    pdcWakeArmed_ = false;
+}
+
+IOReturn PianoFingerprint::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                                void *param1, void *param2, void *param3, void *param4) {
+    if (functionName && functionName->isEqualTo("IOPlatformQuiesceAction")) {
+        // Runs inside piano_s2idle_enter with interrupts disabled and secondary CPUs frozen: no locks.
+        if (__atomic_load_n(&keptAcrossSleep_, __ATOMIC_ACQUIRE) && !stopping_ && powered_ && sensorReady_ && pdcAttached_) {
+            armPdcWakeLocked();
+        }
+        return kIOReturnSuccess;
+    }
+    if (functionName && functionName->isEqualTo("IOPlatformActiveAction")) {
+        // Runs immediately after piano_s2idle_loop exits, before interrupts re-enable: capture
+        // the wake latch and disarm PDC cleanly so no stale ISR races with resume.
+        if (pdcWakeArmed_) {
+            uint32_t gicdPend = 0u, tlmmSts = 0u, tlmmIo = 0u;
+            if (gicdVa_) {
+                constexpr uint32_t kGicdIspendr = 0x200u + 4u * (kIrqPdcIntid / 32u);
+                if (pianoirq::rd32(gicdVa_ + kGicdIspendr) & pianoirq::gicdBit(kIrqPdcIntid)) gicdPend = 1u;
+            }
+            if (io_.irq) {
+                tlmmSts = io_.readIrq(kIntrStatus) & 1u;
+                tlmmIo = io_.readIrq(kIo) & 1u;
+            }
+            pdcDiag_.actGicd = gicdPend;
+            pdcDiag_.actSts = tlmmSts;
+            pdcDiag_.actIo = tlmmIo;
+            pdcDiag_.actPdc = pdcVa_ ? pianoirq::rd32(pdcVa_ + kPdcIrqCfgOff) : 0u;
+            if (gicdPend || tlmmSts || tlmmIo) {
+                __atomic_store_n(&pdcWakeFired_, true, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&sleepWakeCount_, 1u, __ATOMIC_ACQ_REL);
+            }
+            disarmPdcWakeLocked();
+        }
+        return kIOReturnSuccess;
+    }
+    return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+}
+
 void PianoFingerprint::applyPower(bool on) {
+    bool wokeByFingerprint = false;
+    bool touchedDuringSleepEntry = false;
     {
         Lock lock(pinsLock_);
         systemOn_ = on;
-        if (!on || stopping_) parkSensor();
-        else if (owner_ && !sensorReady_) restoreSensor(true);
+        if (!on || stopping_) {
+            disarmPdcWakeLocked();
+            if (!stopping_ && owner_ && sleepWakeEnabled_ && powered_ && sensorReady_ && pdcAttached_) {
+                keptAcrossSleep_ = true;
+                __atomic_store_n(&pdcWakeFired_, false, __ATOMIC_RELEASE);
+                if (io_.irq && (io_.readIrq(kIo) & 1u)) touchedDuringSleepEntry = true;
+            } else {
+                keptAcrossSleep_ = false;
+                parkSensor();
+            }
+        } else {
+            disarmPdcWakeLocked();
+            wokeByFingerprint = __atomic_exchange_n(&pdcWakeFired_, false, __ATOMIC_ACQ_REL);
+            if (keptAcrossSleep_) {
+                keptAcrossSleep_ = false;
+                if (powered_ && sensorReady_) {
+                    pins_.rearm(io_);
+                    if (wokeByFingerprint) ++pins_.count;
+                }
+            } else if (owner_ && !sensorReady_) {
+                restoreSensor(true);
+            }
+        }
         powerTransition_ = false;
         IOLockWakeup(pinsLock_, &pins_, false);
     }
     publishStatus();
+    if (!on && touchedDuringSleepEntry) {
+        (void)pianopower::cancelSystemSleep("PianoFingerprint", "fingerprint touch during sleep entry");
+    }
+    if (on && wokeByFingerprint) {
+        if (IOPMrootDomain *root = getPMRootDomain()) {
+            root->requestUserActive(this, "PianoFingerprint sleep wake");
+        }
+    }
 }
 
 void PianoFingerprint::powerWorker(thread_call_param_t context, thread_call_param_t param) {
@@ -338,6 +537,8 @@ void PianoFingerprint::releaseClient(PianoFingerprintUserClient *client) {
     Lock pins(pinsLock_);
     if (owner_ == client) {
         owner_ = nullptr;
+        sleepWakeEnabled_ = false;
+        disarmPdcWakeLocked();
         if (powered_) pins_.disarm(io_);
         IOLockWakeup(pinsLock_, &pins_, false);
     }
@@ -404,6 +605,25 @@ IOReturn PianoFingerprint::reset(const PianoFpResetRequest &req, PianoFpIrqStatu
     return kIOReturnSuccess;
 }
 
+IOReturn PianoFingerprint::setSleepWake(const PianoFpSleepWakeRequest &req, PianoFpInfo &out) {
+    if (req.reserved || req.enabled > PianoFpSleepWakeTrigger) return kIOReturnBadArgument;
+    if (req.enabled == PianoFpSleepWakeTrigger) {
+        (void)pianopower::cancelSystemSleep("PianoFingerprint", "fingerprint wake");
+        if (IOPMrootDomain *root = getPMRootDomain()) {
+            root->requestUserActive(this, "PianoFingerprint wake");
+        }
+        fillInfo(out);
+        return kIOReturnSuccess;
+    }
+    {
+        Lock lock(pinsLock_);
+        sleepWakeEnabled_ = req.enabled != 0u;
+        if (!sleepWakeEnabled_ && pdcWakeArmed_) disarmPdcWakeLocked();
+    }
+    fillInfo(out);
+    return kIOReturnSuccess;
+}
+
 void PianoFingerprint::fillInfo(PianoFpInfo &out) {
     Lock lock(pinsLock_);
     if (powered_ && systemOn_ && !powerTransition_ && pins_.sample(io_)) IOLockWakeup(pinsLock_, &pins_, false);
@@ -414,9 +634,12 @@ void PianoFingerprint::fillInfo(PianoFpInfo &out) {
     if (qtee.ready) state |= PianoFpQteeReady;
     if (qtee_.controller()) state |= PianoFpControllerReady;
     if (qtee_.faulted()) state |= PianoFpTransportFaulted;
+    if (sleepWakeEnabled_) state |= PianoFpSleepWakeEnabled;
+    if (pdcAttached_) state |= PianoFpPdcWakeReady;
+    const uint32_t wakeCount = __atomic_load_n(&sleepWakeCount_, __ATOMIC_ACQUIRE);
     out = {PIANO_FP_ABI_VERSION, mode_, state, qtee.listenerMask, generation_, pins_.count, pins_.level, qtee_.controller(),
            PIANO_FP_IMAGE_MAX, PIANO_FP_PAYLOAD_MAX, qtee.scmStatus, qtee.qteeResult, qtee.callbackCount, qtee_.storageError(),
-           powerError_, 0};
+           powerError_, wakeCount};
 }
 
 void PianoFingerprint::publishStatus() {
@@ -428,6 +651,15 @@ void PianoFingerprint::publishStatus() {
     setProperty("PianoFingerprintPowerError", uint32_t(status.lastPowerError), 32);
     setProperty("PianoFingerprintScmStatus", uint32_t(status.lastScm), 32);
     setProperty("PianoFingerprintQteeResult", uint32_t(status.lastQtee), 32);
+    setProperty("PianoFingerprintSleepWakeCount", status.sleepWakeCount, 32);
+    char diag[224];
+    snprintf(diag, sizeof(diag),
+             "ver=0x%x init=(pdc=0x%x spi=0x%x tlmm=0x%x) arm=(io=%u sts=%u pdc=0x%x spi=0x%x tlmm=0x%x gpre=%u gpost=%u) act=(gicd=%u sts=%u io=%u pdc=0x%x)",
+             pdcDiag_.ver, pdcDiag_.pdcInit, pdcDiag_.spiInit, pdcDiag_.tlmmInit,
+             pdcDiag_.armIo, pdcDiag_.armSts, pdcDiag_.armPdc, pdcDiag_.armSpi, pdcDiag_.armTlmm,
+             pdcDiag_.armGicdPre, pdcDiag_.armGicdPost,
+             pdcDiag_.actGicd, pdcDiag_.actSts, pdcDiag_.actIo, pdcDiag_.actPdc);
+    setProperty("PianoFingerprintPdcDiag", diag);
 }
 
 IOReturn PianoFingerprint::method(PianoFingerprintUserClient *client, uint32_t selector, const void *in, void *out) {
@@ -438,7 +670,8 @@ IOReturn PianoFingerprint::method(PianoFingerprintUserClient *client, uint32_t s
     {
         Lock pins(pinsLock_);
         if (owner_ != client || stopping_) return kIOReturnOffline;
-        if (selector != PianoFpGetInfo && selector != PianoFpConfigureStorage && (!systemOn_ || powerTransition_))
+        if (selector != PianoFpGetInfo && selector != PianoFpConfigureStorage &&
+            selector != PianoFpSetSleepWake && (!systemOn_ || powerTransition_))
             return kIOReturnNotReady;
     }
     IOReturn result = kIOReturnSuccess;
@@ -468,6 +701,9 @@ IOReturn PianoFingerprint::method(PianoFingerprintUserClient *client, uint32_t s
         case PianoFpConfigureStorage:
             result = qtee_.configure(*static_cast<const PianoFpStorageConfig *>(in));
             *static_cast<PianoFpQteeStatus *>(out) = qtee_.status();
+            break;
+        case PianoFpSetSleepWake:
+            result = setSleepWake(*static_cast<const PianoFpSleepWakeRequest *>(in), *static_cast<PianoFpInfo *>(out));
             break;
         default:
             return kIOReturnUnsupported;

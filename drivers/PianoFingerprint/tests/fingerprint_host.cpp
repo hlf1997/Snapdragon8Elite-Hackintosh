@@ -31,7 +31,8 @@ static_assert(sizeof(PianoFpSendRequestData) == 32 && sizeof(PianoFpSendResponse
 static_assert(sizeof(PianoFpStorageConfig) == 264 && offsetof(PianoFpStorageConfig, root) == 8);
 static_assert(offsetof(PianoFpSendRequestData, command) == 24 && offsetof(PianoFpSendResponse, remaining) == 40);
 static_assert(offsetof(PianoFpLoadResponse, controller) == 24 && offsetof(PianoFpInfo, irqCount) == 20);
-static_assert(PianoFpGetInfo == 0 && PianoFpConfigureStorage == 8 && PianoFpSelectorCount == 9);
+static_assert(sizeof(PianoFpSleepWakeRequest) == 8);
+static_assert(PianoFpGetInfo == 0 && PianoFpConfigureStorage == 8 && PianoFpSetSleepWake == 9 && PianoFpSelectorCount == 10);
 
 void testSmcRetry() {
     constexpr auto request = w::invoke(0x1000, 0x2000);
@@ -379,6 +380,21 @@ void testGpio() {
     assert(!pins.sample(io));
     io.irq[1] = 1;
     assert(pins.sample(io) && pins.count == 2 && !(io.irq[2] & kCfgEnable));
+
+    // PDC v3.2 direct wake route for GPIO 85 (pin 124 -> SPI 635 -> INTID 667).
+    assert(kIrqPdcPin == 124u && kIrqPdcSpi == 635 && kIrqPdcIntid == 667u);
+    const uint32_t armedPdc = pdcIrqCfgArm(kPdcGpioMask | kPdcGpioSts | 0x4u);
+    assert((armedPdc & kPdcTypeMask) == kPdcEdgeRising);
+    assert((armedPdc & kPdcIrqEnable) != 0u);
+    assert((armedPdc & (kPdcGpioMask | kPdcGpioSts)) == 0u);
+    const uint32_t disarmedPdc = pdcIrqCfgDisarm(armedPdc);
+    assert((disarmedPdc & kPdcIrqEnable) == 0u && (disarmedPdc & kPdcGpioMask) != 0u);
+    // TLMM WAKEUP_ENABLE is set iff WAKEUP_PRESENT is set; summary INTR_ENABLE stays off.
+    const uint32_t tlmmWithWake = tlmmWakeArm(kCfgWakeupPresent | kCfgEnable);
+    assert((tlmmWithWake & kCfgWakeupEnable) != 0u && (tlmmWithWake & kCfgEnable) == 0u && (tlmmWithWake & kCfgRawStatus) != 0u);
+    const uint32_t tlmmNoWake = tlmmWakeArm(kCfgEnable);
+    assert((tlmmNoWake & kCfgWakeupEnable) == 0u && (tlmmNoWake & kCfgEnable) == 0u);
+    assert((tlmmWakeDisarm(tlmmWithWake) & (kCfgWakeupEnable | kCfgEnable)) == 0u);
 }
 
 } // namespace

@@ -18,6 +18,8 @@ public:
     void stop(IOService *provider) override;
     void free() override;
     IOReturn setPowerState(unsigned long state, IOService *device) override;
+    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                  void *param1, void *param2, void *param3, void *param4) override;
     IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) override;
     IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) override;
 
@@ -35,6 +37,8 @@ private:
     };
 
     IOMemoryMap *resetMap_ = nullptr, *irqMap_ = nullptr;
+    IOMemoryMap *pdcMap_ = nullptr, *pdcSpiCfgMap_ = nullptr, *gicdMap_ = nullptr;
+    uintptr_t pdcVa_ = 0, pdcSpiCfgVa_ = 0, gicdVa_ = 0;
     IOLock *sessionLock_ = nullptr, *pinsLock_ = nullptr;
     thread_call_t powerCall_ = nullptr;
     PianoFingerprintUserClient *owner_ = nullptr; // updates hold both locks
@@ -42,11 +46,25 @@ private:
     PinIo io_ = {};
     pianofp::Qtee qtee_;
     uint32_t mode_ = 0, rail_ = 0, generation_ = 0;
+    uint32_t sleepWakeCount_ = 0;
     int32_t powerError_ = 0;
+    struct PdcDiag {
+        uint32_t ver = 0, pdcInit = 0, spiInit = 0, tlmmInit = 0;
+        uint32_t armIo = 0, armSts = 0, armPdc = 0, armSpi = 0, armTlmm = 0;
+        uint32_t armGicdPre = 0, armGicdPost = 0;
+        uint32_t actGicd = 0, actSts = 0, actIo = 0, actPdc = 0;
+    } pdcDiag_ = {};
     bool powered_ = false, sensorReady_ = false, railVoted_ = false, pmJoined_ = false;
     bool systemOn_ = true, powerTransition_ = false, stopping_ = false;
+    bool pdcAttached_ = false, pdcWakeArmed_ = false;
+    bool sleepWakeEnabled_ = false, keptAcrossSleep_ = false;
+    volatile bool pdcWakeFired_ = false;
 
     static void powerWorker(thread_call_param_t context, thread_call_param_t state);
+    static void pdcWakeIsr(void *context);
+    void initPdcWake();
+    void armPdcWakeLocked();
+    void disarmPdcWakeLocked();
     void applyPower(bool on);
     bool restoreSensor(bool pulse);
     void parkSensor();
@@ -55,6 +73,7 @@ private:
     void fillIrq(PianoFpIrqStatus &, uint32_t flags = 0);
     IOReturn irqMethod(PianoFingerprintUserClient *, uint32_t selector, const PianoFpIrqWaitRequest *, PianoFpIrqStatus &);
     IOReturn reset(const PianoFpResetRequest &, PianoFpIrqStatus &);
+    IOReturn setSleepWake(const PianoFpSleepWakeRequest &, PianoFpInfo &);
 };
 
 class PianoFingerprintUserClient : public IOUserClient {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "piano_fp_client.h"
 #include "piano_fp_db.h"
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOMessage.h>
 #if __has_include(<IOKit/hid/IOHIDUserDevice.h>)
 #include <IOKit/hid/IOHIDUserDevice.h>
@@ -41,7 +42,7 @@
 #define LOCK_HUD_PATH "/var/run/piano-fp-lock.json"
 #define PAM_LINE "auth sufficient " PIANO_FP_STORAGE_BASE "bin/pam_piano_fp.so\n"
 enum { MAX_CLIENTS = 12, IDLE_MS = 60000, WAKE_RETRY_MS = 1000, WAKE_WINDOW_MS = 15000,
-       CLIENT_WAIT_MS = 2500, LOCK_RECEIPT_MS = 4000 };
+       CLIENT_WAIT_MS = 2500, LOCK_RECEIPT_MS = 6500 };
 
 static PianoFpClient client;
 static GfEngine engine;
@@ -53,15 +54,29 @@ static pthread_mutex_t receipt_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t lock_watch_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t lock_watch_cond = PTHREAD_COND_INITIALIZER;
 static atomic_bool sleeping;
+static atomic_bool sleep_pending;
+static atomic_bool kext_sleeping;
 static atomic_bool screen_locked;
+static atomic_bool display_on = true;
+static atomic_bool screen_off_enabled;
 static atomic_bool client_waiting;
 static atomic_uint power_epoch;
+static atomic_uint watch_epoch;
 static atomic_uint lock_epoch;
 static atomic_uint clients;
+static atomic_uint_least64_t sleep_debounce_until;
 static unsigned hardware_waiters; // Protected by operation.
 static io_connect_t power_port;
+static io_service_t display_service;
+static io_object_t display_interest;
+static IOPMAssertionID wake_assertion;
 static uint64_t last_used, recovery_until, retry_at;
 static unsigned seen_epoch, recovery_epoch, refreshed_lock_epoch;
+static bool sleep_wake_armed;
+static uint64_t sleep_challenge;
+static uint32_t pre_sleep_wake_count;
+static int last_kext_sleep_wake = -1;
+static bool sensor_screen_off;
 
 typedef struct {
     bool valid;
@@ -71,7 +86,7 @@ typedef struct {
 } LockReceipt;
 static LockReceipt receipt;
 
-typedef struct { unsigned power_epoch, lock_epoch; } LockWatch;
+typedef struct { unsigned power_epoch, watch_epoch, lock_epoch; bool allow_unlocked_dark; } LockWatch;
 
 typedef struct {
     int fd;
@@ -101,6 +116,60 @@ static void wake_lock_watch(void) {
     pthread_mutex_lock(&lock_watch_mutex);
     pthread_cond_broadcast(&lock_watch_cond);
     pthread_mutex_unlock(&lock_watch_mutex);
+}
+static bool refresh_display_on(void) {
+    if (!display_service) {
+        display_service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NativeGopDisplay"));
+    }
+    if (!display_service) return atomic_load(&display_on);
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(display_service, CFSTR("piano-display-power"),
+                                                     kCFAllocatorDefault, 0);
+    if (!prop) return atomic_load(&display_on);
+    bool on = true;
+    if (CFGetTypeID(prop) == CFBooleanGetTypeID()) {
+        on = CFBooleanGetValue((CFBooleanRef)prop);
+    } else if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+        int val = 1;
+        if (CFNumberGetValue((CFNumberRef)prop, kCFNumberIntType, &val)) on = val != 0;
+    }
+    CFRelease(prop);
+    atomic_store(&display_on, on);
+    return on;
+}
+static void display_interest_cb(void *refcon, io_service_t service, uint32_t messageType, void *messageArgument) {
+    (void)refcon; (void)service; (void)messageType; (void)messageArgument;
+    bool prev = atomic_load(&display_on);
+    bool cur = refresh_display_on();
+    if (prev != cur) {
+        syslog(LOG_NOTICE, "piano-fpd: display power changed -> %s", cur ? "ON" : "OFF");
+        wake_lock_watch();
+    }
+}
+static bool set_kext_sleep_wake_action(uint32_t action, PianoFpInfo *out_info) {
+    if (piano_fp_open(&client) != KERN_SUCCESS) return false;
+    PianoFpSleepWakeRequest req = {.enabled = action, .reserved = 0u};
+    PianoFpInfo info = {0};
+    size_t out_size = sizeof(info);
+    kern_return_t rc = IOConnectCallStructMethod(client.connection, PianoFpSetSleepWake,
+                                                 &req, sizeof(req), &info, &out_size);
+    if (rc != KERN_SUCCESS || out_size != sizeof(info)) return false;
+    if (action == PianoFpSleepWakeDisable || action == PianoFpSleepWakeEnable) {
+        last_kext_sleep_wake = (action == PianoFpSleepWakeEnable) ? 1 : 0;
+    }
+    if (out_info) *out_info = info;
+    return true;
+}
+static bool set_kext_sleep_wake(bool enabled, PianoFpInfo *out_info) {
+    return set_kext_sleep_wake_action(enabled ? PianoFpSleepWakeEnable : PianoFpSleepWakeDisable, out_info);
+}
+static void wake_display_now(void) {
+    atomic_store(&sleep_pending, false);
+    IOPMAssertionID id = wake_assertion;
+    IOReturn rc = IOPMAssertionDeclareUserActivity(CFSTR("XiaomiFingerprintWake"), kIOPMUserActiveLocal, &id);
+    if (rc == kIOReturnSuccess) wake_assertion = id;
+    if (client.connection) {
+        (void)set_kext_sleep_wake_action(PianoFpSleepWakeTrigger, NULL);
+    }
 }
 static bool read_owner(void) {
     int fd = open(OWNER_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -216,8 +285,16 @@ static bool keep_going_lock(void *opaque) {
 }
 static bool keep_watching_lock(void *opaque) {
     const LockWatch *watch = opaque;
-    return !atomic_load(&sleeping) && watch->power_epoch == atomic_load(&power_epoch) &&
-           atomic_load(&screen_locked) && watch->lock_epoch == atomic_load(&lock_epoch) &&
+    bool disp = atomic_load(&display_on);
+    bool dark = atomic_load(&screen_off_enabled);
+    if (!disp && !dark) return false;
+    bool locked = atomic_load(&screen_locked);
+    bool dark_wait = watch->allow_unlocked_dark && dark && (atomic_load(&sleep_pending) || !disp);
+    if (!locked && !dark_wait) return false;
+    if (locked && !watch->allow_unlocked_dark && watch->lock_epoch != atomic_load(&lock_epoch)) return false;
+    return !atomic_load(&sleeping) && !atomic_load(&kext_sleeping) &&
+           watch->power_epoch == atomic_load(&power_epoch) &&
+           watch->watch_epoch == atomic_load(&watch_epoch) &&
            !atomic_load(&client_waiting);
 }
 static void progress(void *opaque, GfEvent event) {
@@ -284,7 +361,9 @@ static FpCode metadata_error(FpReply *reply) {
 }
 static FpCode set_policy(const FpRequest *req, FpDb *db, FpReply *reply) {
     if (!console_owner() || atomic_load(&screen_locked)) return FP_DENIED;
-    uint32_t flag = req->action == FP_SUDO_SET ? FP_SUDO_ENABLED : FP_LOCK_REQUESTED;
+    uint32_t flag = req->action == FP_SUDO_SET ? FP_SUDO_ENABLED
+                  : req->action == FP_SCREEN_OFF_SET ? FP_SCREEN_OFF_UNLOCK
+                  : FP_LOCK_REQUESTED;
     if (req->value && flag == FP_SUDO_ENABLED && (!db->count || !pam_installed())) {
         strlcpy(reply->message, "Enroll a finger and install the opt-in sudo_local entry first.", sizeof(reply->message));
         return FP_UNAVAILABLE;
@@ -299,6 +378,10 @@ static FpCode set_policy(const FpRequest *req, FpDb *db, FpReply *reply) {
     else updated.flags &= ~flag;
     if (!fp_db_write(DB_PATH, &updated)) return metadata_error(reply);
     *db = updated;
+    atomic_store(&screen_off_enabled, (db->flags & FP_SCREEN_OFF_UNLOCK) != 0);
+    bool want_sleep_wake = lock_installed && db->count > 0 &&
+                           (db->flags & FP_LOCK_REQUESTED) && (db->flags & FP_SCREEN_OFF_UNLOCK);
+    (void)set_kext_sleep_wake(want_sleep_wake, NULL);
     if (flag == FP_LOCK_REQUESTED && !req->value) {
         invalidate_receipt();
         publish_lock_hud("disabled");
@@ -307,6 +390,7 @@ static FpCode set_policy(const FpRequest *req, FpDb *db, FpReply *reply) {
     }
     if (req->value && flag == FP_LOCK_REQUESTED && !lock_installed)
         strlcpy(reply->message, "Preference saved. Install the optional lock-screen PAM entries to activate it.", sizeof(reply->message));
+    wake_lock_watch();
     return FP_SUCCESS;
 }
 static FpCode enumerate(FpDb *db, FpReply *reply, size_t *count) {
@@ -427,9 +511,9 @@ static FpCode status(FpReply *reply) {
     GfResult r = gf_info(&engine, &info);
     if (r != GF_OK) return report_gf(r, reply);
     snprintf(reply->message, sizeof(reply->message),
-             "ABI %u state 0x%x generation %u controller 0x%x chip 0x%02x GPIO85 level %u edges %u SCM %d QTEE %d fs %u",
+             "ABI %u state 0x%x generation %u controller 0x%x chip 0x%02x GPIO85 level %u edges %u SCM %d QTEE %d fs %u wakes %u",
              info.abiVersion, info.state, info.generation, info.controller, engine.chip, info.irqLevel,
-             info.irqCount, info.lastScm, info.lastQtee, info.lastStorageError);
+             info.irqCount, info.lastScm, info.lastQtee, info.lastStorageError, info.sleepWakeCount);
     return FP_SUCCESS;
 }
 
@@ -441,7 +525,7 @@ static FpCode perform(Task *task, const FpRequest *req, FpReply *reply) {
     reply->flags |= db.flags;
     if (req->action == FP_SUDO_CHECK)
         return (db.flags & FP_SUDO_ENABLED) && db.count && pam_installed() ? FP_SUCCESS : FP_DENIED;
-    if (req->action == FP_SUDO_SET || req->action == FP_LOCK_SET) {
+    if (req->action == FP_SUDO_SET || req->action == FP_LOCK_SET || req->action == FP_SCREEN_OFF_SET) {
         FpCode code = set_policy(req, &db, reply);
         reply->flags = db.flags | (reply->flags & (FP_PAM_INSTALLED | FP_LOCK_READY));
         return code;
@@ -608,46 +692,119 @@ static void publish_lock_hud(const char *phase) {
 
 static void lock_watch_progress(void *opaque, GfEvent event) {
     (void)opaque;
-    if (event.kind == GF_EVENT_DOWN) publish_lock_hud("scanning");
-    else if (event.kind == GF_EVENT_UP) publish_lock_hud("ready");
-    else if (event.kind == GF_EVENT_RETRY) publish_lock_hud("retry");
-    else if (event.kind == GF_EVENT_NO_MATCH) publish_lock_hud("no_match");
-    else if (event.kind == GF_EVENT_MATCH) publish_lock_hud("matched");
+    if (event.kind == GF_EVENT_DOWN) {
+        if (!atomic_load(&display_on) || atomic_load(&sleep_pending)) wake_display_now();
+        if (atomic_load(&screen_locked)) publish_lock_hud("scanning");
+    } else if (event.kind == GF_EVENT_UP) {
+        if (atomic_load(&screen_locked)) publish_lock_hud("ready");
+    } else if (event.kind == GF_EVENT_RETRY) {
+        if (atomic_load(&screen_locked)) publish_lock_hud("retry");
+    } else if (event.kind == GF_EVENT_NO_MATCH) {
+        if (atomic_load(&screen_locked)) publish_lock_hud("no_match");
+    } else if (event.kind == GF_EVENT_MATCH) {
+        if (atomic_load(&screen_locked)) publish_lock_hud("matched");
+    }
 }
 
 static void *lock_watch_thread(void *unused) {
     (void)unused;
     bool was_watching = false;
     for (;;) {
-        if (!atomic_load(&screen_locked) || atomic_load(&sleeping) ||
-            atomic_load(&client_waiting) || !lock_pam_installed()) {
+        if (atomic_load(&sleeping) || atomic_load(&client_waiting) || !lock_pam_installed()) {
             if (was_watching && !atomic_load(&screen_locked)) {
                 publish_lock_hud("idle");
                 was_watching = false;
             }
             pthread_mutex_lock(&lock_watch_mutex);
-            if (!atomic_load(&screen_locked) || atomic_load(&sleeping) ||
-                atomic_load(&client_waiting) || !lock_pam_installed()) {
+            if (atomic_load(&sleeping) || atomic_load(&client_waiting) || !lock_pam_installed()) {
                 pthread_cond_wait(&lock_watch_cond, &lock_watch_mutex);
             }
             pthread_mutex_unlock(&lock_watch_mutex);
             continue;
         }
-        pthread_mutex_lock(&receipt_mutex);
-        bool has_receipt = receipt_current();
-        pthread_mutex_unlock(&receipt_mutex);
-        if (has_receipt) {
-            usleep(80000);
+        if (atomic_load(&kext_sleeping)) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 1;
+            pthread_mutex_lock(&lock_watch_mutex);
+            if (atomic_load(&kext_sleeping) && !atomic_load(&sleeping) && !atomic_load(&client_waiting)) {
+                pthread_cond_timedwait(&lock_watch_cond, &lock_watch_mutex, &ts);
+            }
+            pthread_mutex_unlock(&lock_watch_mutex);
+            if (atomic_load(&kext_sleeping) && !pthread_mutex_trylock(&hardware)) {
+                PianoFpInfo info = {0};
+                if (piano_fp_open(&client) == KERN_SUCCESS && gf_info(&engine, &info) == GF_OK &&
+                    (info.state & PianoFpSensorReady) && info.sleepWakeCount != pre_sleep_wake_count) {
+                    atomic_store(&kext_sleeping, false);
+                    atomic_store(&sleep_pending, false);
+                }
+                pthread_mutex_unlock(&hardware);
+            }
             continue;
         }
         FpDb db;
         if (!fp_db_read(DB_PATH, owner, &db) || !(db.flags & FP_LOCK_REQUESTED) || !db.count) {
-            publish_lock_hud("disabled");
+            atomic_store(&screen_off_enabled, false);
+            if (atomic_load(&screen_locked)) publish_lock_hud("disabled");
             was_watching = false;
             usleep(300000);
             continue;
         }
-        if (!was_watching) {
+        bool allow_dark = (db.flags & FP_SCREEN_OFF_UNLOCK) != 0;
+        atomic_store(&screen_off_enabled, allow_dark);
+        bool disp_on = refresh_display_on();
+        bool locked = atomic_load(&screen_locked);
+        bool want_watch = locked || (allow_dark && (atomic_load(&sleep_pending) || !disp_on));
+        if (!want_watch) {
+            if (was_watching) {
+                publish_lock_hud("idle");
+                was_watching = false;
+            }
+            pthread_mutex_lock(&lock_watch_mutex);
+            if (!atomic_load(&screen_locked) && !atomic_load(&sleep_pending) &&
+                atomic_load(&display_on) && !atomic_load(&sleeping) && !atomic_load(&kext_sleeping)) {
+                pthread_cond_wait(&lock_watch_cond, &lock_watch_mutex);
+            }
+            pthread_mutex_unlock(&lock_watch_mutex);
+            continue;
+        }
+        if (locked) {
+            pthread_mutex_lock(&receipt_mutex);
+            bool has_receipt = receipt_current();
+            pthread_mutex_unlock(&receipt_mutex);
+            if (has_receipt) {
+                usleep(80000);
+                continue;
+            }
+        }
+        if (!disp_on && !allow_dark) {
+            if (!sensor_screen_off && !pthread_mutex_trylock(&hardware)) {
+                if (engine.ready) (void)gf_screen(&engine, false);
+                sensor_screen_off = true;
+                pthread_mutex_unlock(&hardware);
+            }
+            if (was_watching) {
+                publish_lock_hud("idle");
+                was_watching = false;
+            }
+            pthread_mutex_lock(&lock_watch_mutex);
+            if (atomic_load(&screen_locked) && !atomic_load(&sleeping) &&
+                !atomic_load(&client_waiting) && !atomic_load(&display_on) &&
+                !atomic_load(&screen_off_enabled)) {
+                pthread_cond_wait(&lock_watch_cond, &lock_watch_mutex);
+            }
+            pthread_mutex_unlock(&lock_watch_mutex);
+            continue;
+        }
+        // Debounce the power-button finger lift right after kIOMessageSystemWillSleep so pressing
+        // the power button with an enrolled finger does not immediately bounce the screen back on.
+        uint64_t debounce_end = atomic_load(&sleep_debounce_until);
+        while (now_ms() < debounce_end && !atomic_load(&sleeping) && !atomic_load(&kext_sleeping) &&
+               !atomic_load(&client_waiting)) {
+            usleep(40000);
+            debounce_end = atomic_load(&sleep_debounce_until);
+        }
+        if (locked && !was_watching) {
             was_watching = true;
             publish_lock_hud("ready");
         }
@@ -655,51 +812,153 @@ static void *lock_watch_thread(void *unused) {
             usleep(60000);
             continue;
         }
-        if (atomic_load(&client_waiting) || !atomic_load(&screen_locked) || atomic_load(&sleeping)) {
+        if (atomic_load(&client_waiting) || atomic_load(&sleeping) || atomic_load(&kext_sleeping) ||
+            (!atomic_load(&screen_locked) && !(allow_dark && (atomic_load(&sleep_pending) || !atomic_load(&display_on)))) ||
+            (!atomic_load(&display_on) && !allow_dark)) {
             pthread_mutex_unlock(&hardware);
             usleep(60000);
             continue;
         }
-        LockWatch watch = {atomic_load(&power_epoch), atomic_load(&lock_epoch)};
-        GfResult r = prepare_sensor(keep_watching_lock, &watch);
+        PianoFpInfo kext_info = {0};
+        if (last_kext_sleep_wake != (allow_dark ? 1 : 0)) {
+            (void)set_kext_sleep_wake(allow_dark, &kext_info);
+        } else if (piano_fp_open(&client) == KERN_SUCCESS) {
+            (void)gf_info(&engine, &kext_info);
+        }
+        // If power button triggered sleep and finger is still resting on sensor, wait briefly for lift.
+        if (atomic_load(&sleep_pending) && kext_info.irqLevel != 0) {
+            for (int wait_lift = 0; wait_lift < 20 && kext_info.irqLevel != 0; ++wait_lift) {
+                if (atomic_load(&sleeping) || atomic_load(&kext_sleeping) || atomic_load(&client_waiting)) break;
+                usleep(80000);
+                if (gf_info(&engine, &kext_info) != GF_OK) break;
+            }
+        }
+        LockWatch watch = {atomic_load(&power_epoch), atomic_load(&watch_epoch),
+                           atomic_load(&lock_epoch), !atomic_load(&screen_locked)};
+        GfResult r = GF_IO;
         GfFinger matched = {0, 0};
-        if (r == GF_OK) {
-            publish_lock_hud("ready");
-            r = gf_verify(&engine, 30000, new_challenge(), keep_watching_lock,
-                          lock_watch_progress, &watch, &matched);
+        bool used_sleep_armed = false;
+        bool kept_armed_for_sleep = false;
+        uint64_t ch = new_challenge();
+        if (sleep_wake_armed) {
+            PianoFpInfo info = {0};
+            if (piano_fp_open(&client) == KERN_SUCCESS && gf_info(&engine, &info) == GF_OK) {
+                if (info.sleepWakeCount != pre_sleep_wake_count) {
+                    syslog(LOG_NOTICE, "piano-fpd: woke from sleep via fingerprint PDC IRQ (count=%u, level=%u)",
+                           info.sleepWakeCount, info.irqLevel);
+                    pre_sleep_wake_count = info.sleepWakeCount;
+                    wake_display_now();
+                }
+                if (engine.ready && engine.active &&
+                    info.generation == engine.generation && info.controller == engine.controller &&
+                    (info.state & PianoFpControllerReady)) {
+                    seen_epoch = watch.power_epoch;
+                    ch = sleep_challenge;
+                    sleep_wake_armed = false;
+                    sleep_challenge = 0;
+                    used_sleep_armed = true;
+                    if (atomic_load(&screen_locked)) publish_lock_hud(info.irqLevel ? "scanning" : "ready");
+                    r = gf_verify_armed(&engine, 2500, ch, keep_watching_lock,
+                                        lock_watch_progress, &watch, &matched);
+                }
+            }
+            if (!used_sleep_armed) {
+                sleep_wake_armed = false;
+                sleep_challenge = 0;
+            }
+        }
+        if (!used_sleep_armed) {
+            r = prepare_sensor(keep_watching_lock, &watch);
+            if (r == GF_OK && sensor_screen_off) {
+                if (gf_screen(&engine, true) == GF_OK) sensor_screen_off = false;
+                else r = prepare_sensor(keep_watching_lock, &watch);
+            }
+            if (r == GF_OK) {
+                if (atomic_load(&screen_locked)) publish_lock_hud("ready");
+                r = gf_verify_sleepable(&engine, 30000, ch, keep_watching_lock,
+                                        lock_watch_progress, &watch, &matched,
+                                        allow_dark ? &kept_armed_for_sleep : NULL);
+                if (kept_armed_for_sleep) {
+                    sleep_wake_armed = true;
+                    sleep_challenge = ch;
+                    pre_sleep_wake_count = kext_info.sleepWakeCount;
+                    atomic_store(&kext_sleeping, true);
+                    syslog(LOG_NOTICE, "piano-fpd: kext entered sleep with Goodix AUTH armed (count=%u)",
+                           pre_sleep_wake_count);
+                }
+            }
         }
         last_used = now_ms();
         pthread_mutex_unlock(&hardware);
 
-        if (r == GF_OK && keep_watching_lock(&watch) && same_owner() && console_owner() &&
+        if (kept_armed_for_sleep) continue;
+
+        if (r == GF_OK && !atomic_load(&sleeping) && !atomic_load(&kext_sleeping) &&
+            watch.power_epoch == atomic_load(&power_epoch) && same_owner() && console_owner() &&
             fp_db_find(&db, matched)) {
+            bool was_dark = !refresh_display_on() || atomic_load(&sleep_pending);
+            wake_display_now();
+            if (was_dark) {
+                uint64_t wake_deadline = now_ms() + 2500;
+                while (now_ms() < wake_deadline && !atomic_load(&sleeping) && !atomic_load(&kext_sleeping)) {
+                    if (refresh_display_on()) break;
+                    usleep(30000);
+                }
+                if (!atomic_load(&sleeping) && !atomic_load(&kext_sleeping)) usleep(220000);
+            }
+            // If screen was just waking from sleep/blank, give lock-agent a brief window to report lock state.
+            if (!atomic_load(&screen_locked) && was_dark) {
+                uint64_t lock_wait = now_ms() + 350;
+                while (now_ms() < lock_wait && !atomic_load(&screen_locked)) usleep(30000);
+            }
+            if (!atomic_load(&screen_locked)) {
+                syslog(LOG_NOTICE, "piano-fpd: dark-screen fingerprint matched fid=%u; display awake (unlocked)",
+                       matched.fid);
+                usleep(250000);
+                continue;
+            }
             publish_lock_hud("matched");
             pthread_mutex_lock(&receipt_mutex);
-            receipt = (LockReceipt){true, owner, watch.power_epoch, watch.lock_epoch, now_ms() + LOCK_RECEIPT_MS};
+            receipt = (LockReceipt){true, owner, atomic_load(&power_epoch), atomic_load(&lock_epoch),
+                                    now_ms() + LOCK_RECEIPT_MS};
             pthread_mutex_unlock(&receipt_mutex);
-            syslog(LOG_NOTICE, "piano-fpd: lock-screen fingerprint matched fid=%u; submitting unlock", matched.fid);
-            tap_return_key();
-            // If the display was asleep, macOS may swallow the first HID keystroke solely to wake the screen.
-            // Wait 450 ms and retry once if PAM has not yet consumed the hardware-verified receipt.
-            usleep(450000);
-            pthread_mutex_lock(&receipt_mutex);
-            bool still_pending = receipt_current();
-            pthread_mutex_unlock(&receipt_mutex);
-            if (still_pending && atomic_load(&screen_locked) && !atomic_load(&sleeping)) {
-                syslog(LOG_NOTICE, "piano-fpd: receipt still pending after wake; re-submitting unlock");
+            static const unsigned retry_delays_ms[] = { 350, 550, 700 };
+            for (size_t attempt = 0; attempt <= sizeof(retry_delays_ms) / sizeof(retry_delays_ms[0]); ++attempt) {
+                if (!atomic_load(&screen_locked) || atomic_load(&sleeping)) break;
+                pthread_mutex_lock(&receipt_mutex);
+                bool pending = receipt_current();
+                pthread_mutex_unlock(&receipt_mutex);
+                if (!pending) break;
+                if (attempt == 0) {
+                    syslog(LOG_NOTICE, "piano-fpd: lock-screen fingerprint matched fid=%u (was_dark=%d); submitting unlock",
+                           matched.fid, was_dark ? 1 : 0);
+                } else {
+                    syslog(LOG_NOTICE, "piano-fpd: receipt still pending (attempt %zu); re-submitting unlock", attempt + 1);
+                    wake_display_now();
+                }
                 tap_return_key();
+                if (attempt == sizeof(retry_delays_ms) / sizeof(retry_delays_ms[0])) break;
+                uint64_t wait_until = now_ms() + retry_delays_ms[attempt];
+                while (now_ms() < wait_until) {
+                    if (!atomic_load(&screen_locked) || atomic_load(&sleeping)) break;
+                    pthread_mutex_lock(&receipt_mutex);
+                    pending = receipt_current();
+                    pthread_mutex_unlock(&receipt_mutex);
+                    if (!pending) break;
+                    usleep(40000);
+                }
             }
-            usleep(1050000);
+            usleep(250000);
         } else if (r == GF_NO_MATCH) {
-            publish_lock_hud("no_match");
+            if (atomic_load(&screen_locked)) publish_lock_hud("no_match");
             usleep(1400000);
             if (atomic_load(&screen_locked) && !atomic_load(&sleeping)) publish_lock_hud("ready");
         } else if (r == GF_TIMEOUT) {
             if (atomic_load(&screen_locked) && !atomic_load(&sleeping)) publish_lock_hud("ready");
             usleep(150000);
         } else if (r != GF_CANCELLED) {
-            syslog(LOG_WARNING, "piano-fpd: lock_watch sensor error=%u cmd=%u qtee=%d goodix=%u",
-                   r, engine.last_command, engine.last_qtee, engine.last_goodix);
+            syslog(LOG_WARNING, "piano-fpd: lock_watch sensor error=%u cmd=%u io=0x%08x qtee=%d goodix=%u",
+                   r, engine.last_command, (uint32_t)engine.last_io, engine.last_qtee, engine.last_goodix);
             usleep(500000);
         } else {
             usleep(150000);
@@ -787,22 +1046,61 @@ static void power_changed(void *ref, io_service_t service, natural_t type, void 
         case kIOMessageCanSystemSleep:
             IOAllowPowerChange(power_port, (long)arg);
             break;
-        case kIOMessageSystemWillSleep:
-            atomic_store(&sleeping, true);
-            atomic_fetch_add(&power_epoch, 1);
+        case kIOMessageSystemWillSleep: {
             invalidate_receipt();
-            if (!pthread_mutex_trylock(&hardware)) {
+            FpDb db;
+            bool want_sleep_wake = lock_pam_installed() && fp_db_read(DB_PATH, owner, &db) &&
+                                   (db.flags & FP_LOCK_REQUESTED) && (db.flags & FP_SCREEN_OFF_UNLOCK) &&
+                                   db.count > 0;
+            if (want_sleep_wake) {
+                // Keep lock_watch_thread active throughout DarkWake / pre-sleep so touching the
+                // sensor immediately cancels sleep and wakes the display. When the kext finally
+                // enters setPowerState(0), gf_verify_sleepable leaves Goodix AUTH armed for PDC.
+                atomic_store(&screen_off_enabled, true);
+                atomic_store(&sleep_pending, true);
+                atomic_store(&sleep_debounce_until, now_ms() + 650);
+                atomic_fetch_add(&watch_epoch, 1);
+                if (client.connection) {
+                    PianoFpInfo info = {0};
+                    if (set_kext_sleep_wake(true, &info)) {
+                        pre_sleep_wake_count = info.sleepWakeCount;
+                    }
+                }
+                wake_lock_watch();
+                syslog(LOG_NOTICE, "piano-fpd: sleep pending with screen-off wake active (debounce 650 ms)");
+                IOAllowPowerChange(power_port, (long)arg);
+                break;
+            }
+            atomic_store(&sleeping, true);
+            atomic_store(&sleep_pending, false);
+            atomic_store(&kext_sleeping, false);
+            atomic_fetch_add(&power_epoch, 1);
+            bool got_hw = false;
+            uint64_t wait_end = now_ms() + 800;
+            while (now_ms() < wait_end) {
+                if (!pthread_mutex_trylock(&hardware)) { got_hw = true; break; }
+                usleep(15000);
+            }
+            if (got_hw) {
+                sleep_wake_armed = false;
+                sleep_challenge = 0;
+                (void)set_kext_sleep_wake(false, NULL);
                 if (engine.ready) (void)gf_screen(&engine, false);
                 engine.ready = false;
                 pthread_mutex_unlock(&hardware);
             }
             IOAllowPowerChange(power_port, (long)arg);
             break;
-        case kIOMessageSystemHasPoweredOn:
-            atomic_fetch_add(&power_epoch, 1);
-            atomic_store(&sleeping, false);
+        }
+        case kIOMessageSystemHasPoweredOn: {
+            bool was_deep_or_off = atomic_exchange(&sleeping, false) ||
+                                   atomic_exchange(&kext_sleeping, false);
+            atomic_store(&sleep_pending, false);
+            if (was_deep_or_off) atomic_fetch_add(&power_epoch, 1);
+            (void)refresh_display_on();
             wake_lock_watch();
             break;
+        }
         default: break;
     }
 }
@@ -812,20 +1110,23 @@ static void maintain(void) {
     unsigned epoch = atomic_load(&power_epoch);
     FpDb db;
     bool lock_active = fp_db_read(DB_PATH, owner, &db) && (db.flags & FP_LOCK_REQUESTED) && db.count > 0;
-    if (!atomic_load(&sleeping) && epoch != recovery_epoch) {
+    if (!atomic_load(&sleeping) && !atomic_load(&kext_sleeping) && epoch != recovery_epoch) {
         recovery_epoch = epoch;
         if (client.connection || lock_active) {
             recovery_until = now + WAKE_WINDOW_MS;
             retry_at = now;
         }
     }
-    if (!atomic_load(&sleeping) && (client.connection || lock_active) && now < recovery_until && now >= retry_at) {
+    if (!atomic_load(&sleeping) && !atomic_load(&kext_sleeping) &&
+        (client.connection || lock_active) && now < recovery_until && now >= retry_at) {
         if (make_ready(NULL) == GF_OK) {
             recovery_until = 0;
             last_used = now;
         } else retry_at = now + WAKE_RETRY_MS;
     }
-    if (client.connection && !atomic_load(&screen_locked) && now - last_used >= IDLE_MS && now >= recovery_until) {
+    if (client.connection && !atomic_load(&screen_locked) && !atomic_load(&sleep_pending) &&
+        !atomic_load(&kext_sleeping) && atomic_load(&display_on) &&
+        now - last_used >= IDLE_MS && now >= recovery_until) {
         if (engine.ready && !atomic_load(&sleeping)) (void)gf_screen(&engine, false);
         piano_fp_close(&client);
         engine.ready = false;
@@ -860,6 +1161,11 @@ int main(void) {
     }
     dispatch_queue_t power_queue = dispatch_queue_create("org.unixnu.piano-fingerprint.power", DISPATCH_QUEUE_SERIAL);
     IONotificationPortSetDispatchQueue(notify, power_queue);
+    (void)refresh_display_on();
+    if (display_service) {
+        (void)IOServiceAddInterestNotification(notify, display_service, kIOGeneralInterest,
+                                               display_interest_cb, NULL, &display_interest);
+    }
 
     pthread_t watcher;
     if (!pthread_create(&watcher, NULL, lock_watch_thread, NULL)) pthread_detach(watcher);

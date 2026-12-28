@@ -8,7 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { DB_VERSION = 1, DB_FLAGS = FP_SUDO_ENABLED | FP_LOCK_REQUESTED };
+enum { DB_VERSION = 1, DB_FLAGS = FP_SUDO_ENABLED | FP_LOCK_REQUESTED | FP_SCREEN_OFF_UNLOCK };
 _Static_assert(sizeof(FpRecord) == 76 && sizeof(FpDb) == 776, "DB layout");
 
 static bool same_finger(GfFinger a, GfFinger b) {

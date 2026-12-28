@@ -15,7 +15,8 @@ constexpr StructureSizes kMethods[] = {
     {0, sizeof(PianoFpQteeStatus)},
     {sizeof(PianoFpLoadRequest), sizeof(PianoFpLoadResponse)},
     {sizeof(PianoFpSendRequestData), sizeof(PianoFpSendResponse)},
-    {sizeof(PianoFpStorageConfig), sizeof(PianoFpQteeStatus)}
+    {sizeof(PianoFpStorageConfig), sizeof(PianoFpQteeStatus)},
+    {sizeof(PianoFpSleepWakeRequest), sizeof(PianoFpInfo)}
 };
 static_assert(sizeof(kMethods) / sizeof(*kMethods) == PianoFpSelectorCount);
 
