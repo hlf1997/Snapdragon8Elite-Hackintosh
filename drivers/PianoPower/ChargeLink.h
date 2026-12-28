@@ -69,17 +69,20 @@ struct MippsPdoBinding {
     return bound && !observedNine && bootstrap == 0x7301f441u && now >= boundMs && now-boundMs < 10000u;
   }
   bool observedNine = false, observedFull = false;
+  static bool at5vOrFreshWake(const PianoChargeState &s) {
+    return (s.volt_set_prop == 0 && s.volt_set_value == 0) ||
+           (s.volt_set_prop == PIANO_CHG_PD_FIXED && s.volt_set_value == 5000);
+  }
   // Only the verified 6.1 A profile previously confirmed at full buck
   // current can use the ordinary reduced PPS rung after thermal withdrawal.
   bool reducedReturn(const PianoChargeState &s, uint64_t now) const {
     if (!s.hv_retry_ms || now < s.hv_retry_ms) return false;
     return bound && bootstrap == 0x7301f441u && observedNine && observedFull && !s.pps_skin_hot &&
-           !s.pps_failed && s.hv == PIANO_CHG_HV_OFF && s.volt_set_prop == PIANO_CHG_PD_FIXED &&
-           s.volt_set_value == 5000 && s.hv_skin_tier != 0;
+           !s.pps_failed && s.hv == PIANO_CHG_HV_OFF && at5vOrFreshWake(s) && s.hv_skin_tier != 0;
   }
   bool cooledReturn(const PianoChargeState &s) const {
     return bound && observedNine && !s.pps_skin_hot && !s.hv_skin_tier && !s.pps_failed &&
-           s.hv == PIANO_CHG_HV_OFF && s.volt_set_prop == PIANO_CHG_PD_FIXED && s.volt_set_value == 5000;
+           s.hv == PIANO_CHG_HV_OFF && at5vOrFreshWake(s);
   }
   // Preserve the live proposal only during the same bounded PPS transaction.
   // The previous fixed contract cannot grant higher current. The policy owns
@@ -121,8 +124,9 @@ struct MippsPdoBinding {
     relinked = true;
     bootstrap = 0;
     boundMs = 0;
-    observedNine = false;
-    observedFull = false;
+    // Preserve observedNine/observedFull across same-attach wake relink so
+    // cooledReturn()/reducedReturn() can re-enter 9 V PPS after s2idle once
+    // post-wake verification succeeds. Detach or needsRelinkReset() clears all.
   }
   bool needsRelinkReset(const PianoMca &m) const {
     if (!relinked) return false;

@@ -3669,6 +3669,10 @@ void PianoPower::stepPolicy(uint64_t now)
   } else if (!sleepAsk && fHandover) {
     fHandover = false;
     fHandoverAcked = false;
+    if (fHandoverFault) {
+      fHandoverFault = false;
+      setProperty("PianoChargeHandoverFault", false);
+    }
     note("policy: awake again (wake %u)", __atomic_load_n(&fWakes, __ATOMIC_ACQUIRE));
   }
   if (downAsk && !fShutdownSeen) {

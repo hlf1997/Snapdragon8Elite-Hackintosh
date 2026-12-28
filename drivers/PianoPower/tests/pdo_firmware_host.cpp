@@ -988,9 +988,27 @@ static void relinkVerification() {
   b.binding.begin(b.m, b.contract, 1, b.now);
   CHECK(b.binding.link == b.m.links && b.binding.attach == 1 && !b.binding.relinked);
 
-  // Relink across s2idle must mark the inherited binding pending post-wake verification.
+  // Relink across s2idle must mark the inherited binding pending post-wake verification
+  // while preserving observedNine/observedFull for post-wake PPS return.
+  b.binding.observedNine = true;
+  b.binding.observedFull = true;
   b.binding.relink(b.m.links + 1);
-  CHECK(b.binding.link == b.m.links + 1 && b.binding.attach == 1 && !b.binding.bound && b.binding.relinked);
+  CHECK(b.binding.link == b.m.links + 1 && b.binding.attach == 1 && !b.binding.bound &&
+        b.binding.relinked && b.binding.observedNine && b.binding.observedFull);
+
+  // Fresh wake state after ChargePolicy forget() (volt_set_prop=0, volt_set_value=0)
+  // must allow cooledReturn() and reducedReturn() once rebound.
+  MippsPdoBinding wakeBind = b.binding;
+  wakeBind.bound = true;
+  wakeBind.bootstrap = 0x7301f441u;
+  PianoChargeState wakeSt{};
+  wakeSt.hv = PIANO_CHG_HV_OFF;
+  wakeSt.volt_set_prop = 0;
+  wakeSt.volt_set_value = 0;
+  CHECK(wakeBind.cooledReturn(wakeSt));
+  wakeSt.hv_skin_tier = 1;
+  wakeSt.hv_retry_ms = 1000;
+  CHECK(wakeBind.reducedReturn(wakeSt, 1000));
 
   // Partial wake scan (neither McaPdVerified nor McaPdos valid yet) keeps relinked pending.
   PianoMca partial{};
