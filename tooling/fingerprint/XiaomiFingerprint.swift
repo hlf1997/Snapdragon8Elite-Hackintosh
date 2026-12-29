@@ -515,7 +515,9 @@ private struct FingerprintBadge: View {
             if active && !reduceMotion {
                 withAnimation(.easeInOut(duration: 1.45).repeatForever(autoreverses: true)) { pulse = true }
             } else {
-                withAnimation(.easeOut(duration: 0.2)) { pulse = false }
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { pulse = false }
             }
         }
         .onChange(of: sample) { _, _ in
@@ -683,34 +685,55 @@ private struct PolicyRow: View {
 
 struct SettingsView: View {
     @ObservedObject var model: FingerprintModel
+    var embedded: Bool = false
+    var onHeightChange: ((CGFloat) -> Void)? = nil
     @State private var deleteCandidate: Finger?
     @State private var showDetails = false
 
     private let columns = [GridItem(.adaptive(minimum: 100, maximum: 119), spacing: 9, alignment: .leading)]
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 17) {
-                hero
-                if let notice = model.notice {
-                    Label(notice, systemImage: "exclamationmark.circle")
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                }
-                fingerprintSection
-                policySection
-                diagnostics
-                Label("指纹模板加密保存于 SM8750 TrustZone 安全存储，绝不保存或模拟输入账户密码。",
-                      systemImage: "lock.shield")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 3)
+    private var mainContent: some View {
+        VStack(alignment: .leading, spacing: embedded ? 14 : 17) {
+            hero
+            if let notice = model.notice {
+                Label(notice, systemImage: "exclamationmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(.red)
             }
-            .frame(maxWidth: 760)
-            .padding(.horizontal, 23)
-            .padding(.top, 12)
-            .padding(.bottom, 21)
-            .frame(maxWidth: .infinity)
+            fingerprintSection
+            policySection
+            diagnostics
+            Label("指纹模板加密保存于 SM8750 TrustZone 安全存储，绝不保存或模拟输入账户密码。",
+                  systemImage: "lock.shield")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 3)
+        }
+        .frame(maxWidth: embedded ? .infinity : 760, alignment: .leading)
+        .padding(.horizontal, embedded ? 20 : 23)
+        .padding(.top, embedded ? 6 : 12)
+        .padding(.bottom, embedded ? 24 : 21)
+        .frame(maxWidth: .infinity)
+        .background {
+            if embedded {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { onHeightChange?(proxy.size.height) }
+                        .onChange(of: proxy.size.height) { _, h in onHeightChange?(h) }
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        Group {
+            if embedded {
+                mainContent
+            } else {
+                ScrollView {
+                    mainContent
+                }
+            }
         }
         .sheet(item: $model.sheet) { sheet in
             switch sheet {
@@ -737,12 +760,12 @@ struct SettingsView: View {
     private var hero: some View {
         let tint: Color = model.verified ? jade : model.busy ? rose : model.statusError != nil ? .red : .blue
         return SettingsCard {
-            HStack(spacing: 15) {
-                FingerprintBadge(diameter: 72, tint: tint,
-                                 pulsing: model.busy, success: model.verified)
-                VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: embedded ? 12 : 15) {
+                FingerprintBadge(diameter: embedded ? 56 : 72, tint: tint,
+                                 pulsing: false, success: model.verified)
+                VStack(alignment: .leading, spacing: 4) {
                     Text("触控 ID 与指纹")
-                        .font(.system(size: 22, weight: .bold, design: .rounded))
+                        .font(.system(size: embedded ? 18 : 22, weight: .bold, design: .rounded))
                         .accessibilityAddTraits(.isHeader)
                     Text("Xiaomi Pad 8 Pro · Goodix GF3656 侧边指纹 · TrustZone QTEE")
                         .font(.system(size: 11))
@@ -763,7 +786,7 @@ struct SettingsView: View {
                 .controlSize(.small)
                 .fixedSize()
             }
-            .padding(16)
+            .padding(embedded ? 13 : 16)
             .background {
                 RoundedRectangle(cornerRadius: 18)
                     .fill(LinearGradient(colors: [.blue.opacity(0.10), .indigo.opacity(0.045), .clear],

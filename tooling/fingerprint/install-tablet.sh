@@ -8,9 +8,13 @@ base=/private/var/piano/fingerprint
 store="$base/qtee-storage"
 daemon=org.unixnu.piano-fingerprint
 agent="$daemon.lock-agent"
+touchid_daemon=org.unixnu.piano-touchid-settings
 daemon_plist="/Library/LaunchDaemons/$daemon.plist"
 agent_plist="/Library/LaunchAgents/$agent.plist"
+touchid_plist="/Library/LaunchDaemons/$touchid_daemon.plist"
+touchid_dst="/System/Library/ExtensionKit/Extensions/Touch ID & Password.appex/Contents"
 app="Xiaomi Fingerprint.app"
+standalone_hud="XiaomiFingerprintHUD.app"
 prefpane="XiaomiFingerprint.prefPane"
 hudapp="$prefpane/Contents/Helpers/XiaomiFingerprintHUD.app"
 pam_line="auth sufficient $base/bin/pam_piano_fp.so"
@@ -18,8 +22,12 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 
 enable_sudo=0
 enable_lock=0
-[[ $EUID == 0 && $# -ge 2 && $# -le 4 ]] ||
-  die "Usage: sudo $0 LOCAL_USER ASSET_DIRECTORY [--enable-sudo-pam] [--enable-lock-pam]"
+enable_touchid_settings=0
+if [[ -f "$out/touchid-settings/Contents/MacOS/Touch ID & Password" ]]; then
+  enable_touchid_settings=1
+fi
+[[ $EUID == 0 && $# -ge 2 && $# -le 5 ]] ||
+  die "Usage: sudo $0 LOCAL_USER ASSET_DIRECTORY [--enable-sudo-pam] [--enable-lock-pam] [--enable-touchid-settings]"
 local_user="$1"
 assets_arg="$2"
 shift 2
@@ -27,6 +35,7 @@ for flag in "$@"; do
   case "$flag" in
     --enable-sudo-pam) enable_sudo=1 ;;
     --enable-lock-pam) enable_lock=1 ;;
+    --enable-touchid-settings) enable_touchid_settings=1 ;;
     *) die "Unknown option: $flag" ;;
   esac
 done
@@ -44,10 +53,20 @@ binaries=(piano-fp-cli piano-fpd piano-lock-agent pam_piano_fp.so)
 payloads=(1000 1001 1113-asp-0 1113-asp-1 1113-asp-2 1113-palm-0 1113-palm-1 1113-palm-2 1005 1014)
 sizes=(640 360 512020 512020 512020 512020 512020 512020 116 624)
 calibration=(gf_calibration.so gf_fdt_base.so gf_module_info_0.so gf_otp_info.so)
-for bin in "${binaries[@]}" "$app" "$hudapp" "$prefpane"; do
+for bin in "${binaries[@]}" "$app" "$standalone_hud" "$hudapp" "$prefpane"; do
   codesign --verify --strict "$out/$bin"
 done
 plutil -lint "$out/$daemon.plist" "$out/$agent.plist" >/dev/null
+if [[ $enable_touchid_settings == 1 ]]; then
+  [[ -f "$out/touchid-settings/Contents/MacOS/Touch ID & Password" &&
+     -f "$out/touchid-settings/Contents/MacOS/libPianoTouchIDSettings.dylib" &&
+     -f "$out/touchid-settings/Contents/Info.plist" ]] ||
+    die "Native Touch ID Settings overlay missing in $out/touchid-settings/Contents (rebuild with build.sh --touchid-appex ...)."
+  codesign --verify --strict "$out/piano-touchid-settings-mount"
+  codesign --verify --strict "$out/touchid-settings/Contents/MacOS/Touch ID & Password"
+  codesign --verify --strict "$out/touchid-settings/Contents/MacOS/libPianoTouchIDSettings.dylib"
+  plutil -lint "$out/touchid-settings/Contents/Info.plist" "$out/$touchid_daemon.plist" >/dev/null
+fi
 asset() { [[ -f "$1" && ! -L "$1" && -s "$1" ]] || die "Missing regular asset: $1"; }
 asset "$assets/firmware/gfpia.mdt"
 for i in "${!payloads[@]}"; do
@@ -139,12 +158,43 @@ if ! mv -- "$appstage/$app" "/Applications/$app"; then
   if [[ -d "$appstage/previous" ]]; then mv -- "$appstage/previous" "/Applications/$app"; fi
   die "Could not publish app bundle."
 fi
-mkdir -p /Library/PreferencePanes
-rm -rf "/Library/PreferencePanes/$prefpane"
-ditto "$out/$prefpane" "/Library/PreferencePanes/$prefpane"
-chown -R root:wheel "/Library/PreferencePanes/$prefpane"
-codesign --verify --strict "/Library/PreferencePanes/$hudapp"
-codesign --verify --strict "/Library/PreferencePanes/$prefpane"
+rm -rf "$base/$standalone_hud"
+ditto "$out/$standalone_hud" "$base/$standalone_hud"
+chown -R root:wheel "$base/$standalone_hud"
+codesign --verify --strict "$base/$standalone_hud"
+
+if [[ $enable_touchid_settings == 1 ]]; then
+  if launchctl print "system/$touchid_daemon" >/dev/null 2>&1; then
+    launchctl bootout "system/$touchid_daemon" || true
+  fi
+  killall -9 "Touch ID & Password" 2>/dev/null || true
+  if mount | grep -Fq " on $touchid_dst (bindfs,"; then
+    umount -f "$touchid_dst" || true
+  fi
+  atomic_install 0755 "$out/piano-touchid-settings-mount" "$base/bin/piano-touchid-settings-mount"
+  codesign --verify --strict "$base/bin/piano-touchid-settings-mount"
+  safe_dir "$base/touchid-settings" 0755
+  safe_dir "$base/touchid-settings/Contents" 0755
+  safe_dir "$base/touchid-settings/Contents/MacOS" 0755
+  atomic_install 0644 "$out/touchid-settings/Contents/Info.plist" "$base/touchid-settings/Contents/Info.plist"
+  atomic_install 0755 "$out/touchid-settings/Contents/MacOS/Touch ID & Password" "$base/touchid-settings/Contents/MacOS/Touch ID & Password"
+  atomic_install 0755 "$out/touchid-settings/Contents/MacOS/libPianoTouchIDSettings.dylib" "$base/touchid-settings/Contents/MacOS/libPianoTouchIDSettings.dylib"
+  codesign --verify --strict "$base/touchid-settings/Contents/MacOS/Touch ID & Password"
+  codesign --verify --strict "$base/touchid-settings/Contents/MacOS/libPianoTouchIDSettings.dylib"
+  install -o root -g wheel -m 0644 "$out/$touchid_daemon.plist" "$touchid_plist"
+  launchctl bootstrap system "$touchid_plist"
+  if [[ -d "/Library/PreferencePanes/$prefpane" && ! -L "/Library/PreferencePanes/$prefpane" ]] &&
+     [[ "$(plutil -extract CFBundleIdentifier raw -o - "/Library/PreferencePanes/$prefpane/Contents/Info.plist")" == "$daemon.prefpane" ]]; then
+    rm -rf "/Library/PreferencePanes/$prefpane"
+  fi
+else
+  mkdir -p /Library/PreferencePanes
+  rm -rf "/Library/PreferencePanes/$prefpane"
+  ditto "$out/$prefpane" "/Library/PreferencePanes/$prefpane"
+  chown -R root:wheel "/Library/PreferencePanes/$prefpane"
+  codesign --verify --strict "/Library/PreferencePanes/$hudapp"
+  codesign --verify --strict "/Library/PreferencePanes/$prefpane"
+fi
 
 launchctl bootstrap system "$daemon_plist"
 if launchctl print "gui/$uid" >/dev/null 2>&1; then

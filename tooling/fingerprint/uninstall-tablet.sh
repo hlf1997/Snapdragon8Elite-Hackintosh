@@ -7,6 +7,8 @@ base=/private/var/piano/fingerprint
 daemon=org.unixnu.piano-fingerprint
 agent="$daemon.lock-agent"
 hud="$daemon.lock-hud"
+touchid_daemon=org.unixnu.piano-touchid-settings
+touchid_dst="/System/Library/ExtensionKit/Extensions/Touch ID & Password.appex/Contents"
 line="auth sufficient $base/bin/pam_piano_fp.so"
 for pam in /etc/pam.d/sudo_local /etc/pam.d/screensaver /etc/pam.d/screensaver_new; do
   if [[ -e "$pam" || -L "$pam" ]]; then
@@ -30,11 +32,18 @@ if [[ -f "$base/owner" && ! -L "$base/owner" ]]; then
     launchctl bootout "gui/$uid/$hud"
   fi
 fi
+if launchctl print "system/$touchid_daemon" >/dev/null 2>&1; then launchctl bootout "system/$touchid_daemon"; fi
+killall -9 "Touch ID & Password" 2>/dev/null || true
+if mount | grep -Fq " on $touchid_dst (bindfs,"; then
+  umount -f "$touchid_dst" || true
+fi
 if launchctl print "system/$daemon" >/dev/null 2>&1; then launchctl bootout "system/$daemon"; fi
-rm -f -- "/Library/LaunchDaemons/$daemon.plist" "/Library/LaunchAgents/$agent.plist" "/Library/LaunchAgents/$hud.plist"
-for binary in piano-fp-cli piano-fpd piano-lock-agent pam_piano_fp.so; do
+rm -f -- "/Library/LaunchDaemons/$daemon.plist" "/Library/LaunchDaemons/$touchid_daemon.plist" \
+         "/Library/LaunchAgents/$agent.plist" "/Library/LaunchAgents/$hud.plist"
+for binary in piano-fp-cli piano-fpd piano-lock-agent pam_piano_fp.so piano-touchid-settings-mount; do
   rm -f -- "$base/bin/$binary"
 done
+rm -rf -- "$base/touchid-settings" "$base/XiaomiFingerprintHUD.app"
 app="/Applications/Xiaomi Fingerprint.app"
 if [[ -d "$app" && ! -L "$app" ]] &&
    [[ "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" == "$daemon.app" ]]; then

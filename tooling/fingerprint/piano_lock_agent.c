@@ -18,7 +18,8 @@
 extern char **environ;
 typedef void (*SACLockScreenImmediateFn)(void);
 
-#define HUD_APP_BIN "/Library/PreferencePanes/XiaomiFingerprint.prefPane/Contents/Helpers/XiaomiFingerprintHUD.app/Contents/MacOS/Xiaomi Fingerprint"
+#define HUD_APP_BIN_PRIMARY "/private/var/piano/fingerprint/XiaomiFingerprintHUD.app/Contents/MacOS/Xiaomi Fingerprint"
+#define HUD_APP_BIN_LEGACY "/Library/PreferencePanes/XiaomiFingerprint.prefPane/Contents/Helpers/XiaomiFingerprintHUD.app/Contents/MacOS/Xiaomi Fingerprint"
 
 static io_connect_t g_root_port = IO_OBJECT_NULL;
 static SACLockScreenImmediateFn g_sac_lock = NULL;
@@ -58,10 +59,11 @@ static void ensure_hud_running(void) {
         if (r == 0) return;
         g_hud_pid = -1;
     }
-    if (access(HUD_APP_BIN, X_OK) != 0) return;
-    char *argv[] = { (char *)HUD_APP_BIN, (char *)"--lock-hud", NULL };
+    const char *hud_bin = access(HUD_APP_BIN_PRIMARY, X_OK) == 0 ? HUD_APP_BIN_PRIMARY : HUD_APP_BIN_LEGACY;
+    if (access(hud_bin, X_OK) != 0) return;
+    char *argv[] = { (char *)hud_bin, (char *)"--lock-hud", NULL };
     pid_t pid = -1;
-    if (posix_spawn(&pid, HUD_APP_BIN, NULL, NULL, argv, environ) == 0 && pid > 0) {
+    if (posix_spawn(&pid, hud_bin, NULL, NULL, argv, environ) == 0 && pid > 0) {
         g_hud_pid = pid;
     }
 }
