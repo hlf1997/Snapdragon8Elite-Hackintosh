@@ -23,29 +23,47 @@ cleanup_sleep() {
 # one path per line without word-splitting (preserves spaces such as "NO NAME").
 list_fskit_mounts() {
   /sbin/mount | /usr/bin/awk '
-    /\([^)]*(fskit|lifs)[^)]*\)$/ {
+    /\([^()]*(fskit|lifs)[^()]*\)$/ {
       i = index($0, " on /Volumes/");
       if (i > 0) {
         s = substr($0, i + 4);
-        sub(/ \([^)]*\)$/, "", s);
+        sub(/ \([^()]*\)$/, "", s);
         print s;
       }
     }'
 }
 
+# Count all active fskit/lifs mounts across every mountpoint (including outside /Volumes/)
+# so we never SIGKILL fskit appexes while any fskit/lifs volume is still mounted.
+count_all_fskit_mounts() {
+  /sbin/mount | /usr/bin/awk '
+    BEGIN { n = 0 }
+    /\([^()]*(fskit|lifs)[^()]*\)$/ { n++ }
+    END { print n }'
+}
+
 is_mounted() {
-  mp="$1"
-  /sbin/mount | /usr/bin/awk -v target="$mp" '
-    BEGIN { found = 0 }
+  /sbin/mount | TARGET="$1" /usr/bin/awk '
+    BEGIN { target = ENVIRON["TARGET"]; found = 0 }
     {
       i = index($0, " on /");
       if (i > 0) {
         s = substr($0, i + 4);
-        sub(/ \([^)]*\)$/, "", s);
+        sub(/ \([^()]*\)$/, "", s);
         if (s == target) { found = 1; exit 0; }
       }
     }
     END { exit (found ? 0 : 1) }'
+}
+
+targets_remaining() {
+  for mp in /Volumes/PIANOESP /Volumes/SHARED /Volumes/tmp-mount-*; do
+    if [ -d "$mp" ] && is_mounted "$mp"; then
+      return 0
+    fi
+  done
+  rem=$(list_fskit_mounts | /usr/bin/wc -l | /usr/bin/tr -d ' ')
+  [ "$rem" != "0" ]
 }
 
 do_unmount() {
@@ -82,13 +100,16 @@ do_unmount() {
       fi
     done
 
-    rem=$(list_fskit_mounts | /usr/bin/wc -l | /usr/bin/tr -d ' ')
-    [ "$rem" = "0" ] && break
-    /bin/sleep 0.2
+    if ! targets_remaining; then
+      break
+    fi
+    if [ "$pass" = "1" ]; then
+      /bin/sleep 0.2
+    fi
   done
 
-  rem=$(list_fskit_mounts | /usr/bin/wc -l | /usr/bin/tr -d ' ')
-  log "fskit/lifs mounts remaining=$rem"
+  rem=$(count_all_fskit_mounts)
+  log "fskit/lifs mounts remaining(all)=$rem"
   if [ "$rem" = "0" ]; then
     /usr/bin/killall -9 com.apple.fskit.msdos com.apple.fskit.exfat >/dev/null 2>&1 || true
     log "killed idle fskit appexes"
