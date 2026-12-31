@@ -44,7 +44,7 @@ static PianoStatusPrefs defaultStatusPrefs(void) {
     p.showCpu = YES;
     p.showMemory = YES;
     p.showBarTemp = YES;
-    p.barTempMode = 0; // SoC peak
+    p.barTempMode = 1; // Skin (shell temperature)
     p.showBarNetwork = YES;
     p.showPower = YES;
     p.showPowerOnBattery = NO;
@@ -65,7 +65,7 @@ static NSDictionary<NSString *, id> *defaultPrefsDictionary(void) {
         kPrefShowCpu:             @YES,
         kPrefShowMemory:          @YES,
         kPrefShowBarTemp:         @YES,
-        kPrefBarTempMode:         @(0),
+        kPrefBarTempMode:         @(1),
         kPrefShowBarNetwork:      @YES,
         kPrefShowPower:           @YES,
         kPrefShowPowerOnBattery:  @NO,
@@ -87,7 +87,7 @@ static PianoStatusPrefs loadStatusPrefs(NSUserDefaults *d) {
     p.showMemory = [d boolForKey:kPrefShowMemory];
     p.showBarTemp = [d boolForKey:kPrefShowBarTemp];
     p.barTempMode = [d integerForKey:kPrefBarTempMode];
-    if (p.barTempMode < 0 || p.barTempMode > 2) p.barTempMode = 0;
+    if (p.barTempMode < 0 || p.barTempMode > 2) p.barTempMode = 1;
     p.showBarNetwork = [d boolForKey:kPrefShowBarNetwork];
     p.showPower = [d boolForKey:kPrefShowPower];
     p.showPowerOnBattery = [d boolForKey:kPrefShowPowerOnBattery];

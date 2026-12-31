@@ -1737,7 +1737,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _chkBarCpu.state = _prefs.showCpu ? NSControlStateValueOn : NSControlStateValueOff;
     _chkBarMem.state = _prefs.showMemory ? NSControlStateValueOn : NSControlStateValueOff;
     _chkBarTemp.state = _prefs.showBarTemp ? NSControlStateValueOn : NSControlStateValueOff;
-    _segTempStyle.selectedSegment = (_prefs.barTempMode >= 0 && _prefs.barTempMode <= 2) ? _prefs.barTempMode : 0;
+    _segTempStyle.selectedSegment = (_prefs.barTempMode >= 0 && _prefs.barTempMode <= 2) ? _prefs.barTempMode : 1;
     _segTempStyle.enabled = _prefs.showBarTemp;
     _chkBarNetwork.state = _prefs.showBarNetwork ? NSControlStateValueOn : NSControlStateValueOff;
     _chkBarPower.state = _prefs.showPower ? NSControlStateValueOn : NSControlStateValueOff;
@@ -1766,7 +1766,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _prefs.showCpu = (_chkBarCpu.state == NSControlStateValueOn);
     _prefs.showMemory = (_chkBarMem.state == NSControlStateValueOn);
     _prefs.showBarTemp = (_chkBarTemp.state == NSControlStateValueOn);
-    _prefs.barTempMode = _segTempStyle.selectedSegment >= 0 ? _segTempStyle.selectedSegment : 0;
+    _prefs.barTempMode = _segTempStyle.selectedSegment >= 0 ? _segTempStyle.selectedSegment : 1;
     _segTempStyle.enabled = _prefs.showBarTemp;
     _prefs.showBarNetwork = (_chkBarNetwork.state == NSControlStateValueOn);
     _prefs.showPower = (_chkBarPower.state == NSControlStateValueOn);
